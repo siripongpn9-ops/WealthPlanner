@@ -222,6 +222,13 @@ function estimateStandalonepayoff(liability) {
 
 const MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+// Insurance policy status. "ปิดวงเงินสำเร็จ" = paid-up: no more premiums, but the policy is still in force
+// (cash value + coverage still count). "Pending"/"หมดอายุ" = not in force.
+const POLICY_STATUS_OPTIONS = ["Active", "ปิดวงเงินสำเร็จ", "Pending", "หมดอายุ"];
+const policyInForce = (p) => p.status === "Active" || p.status === "ปิดวงเงินสำเร็จ";
+const policyPaysPremium = (p) => p.status === "Active" && Number(p.premium || 0) > 0;
+const POLICY_PAYMENT_OPTIONS = [...MONTH_ORDER, "Monthly", "-"];
+
 // "YYYY-MM-DD" (or "YYYY-MM") → month index counted from year 0 (year*12 + month0).
 // Years above 2400 are treated as Buddhist Era (พ.ศ.) and converted to AD.
 function dateToMonthIndex(str) {
@@ -541,7 +548,7 @@ const seedData = () => ({
   familyMembers: [
     {
       id: uid(), fullNameTh: "", fullNameEn: "", nickname: "ผู้ใช้หลัก", relationship: "Primary Member", familyRole: "admin", gender: "",
-      generation: "G1", maritalStatus: "", idNumber: "",
+      generation: "G1", maritalStatus: "",
       birthYear: "", birthDate: "", birthDateCalendar: "ad", bloodType: "", medicalConditions: "", emergencyContactName: "", emergencyContactPhone: "",
       notes: "", isAssetHolder: true,
     },
@@ -559,6 +566,23 @@ const seedData = () => ({
 
 // Fill in any fields missing from older saved data so new features don't crash.
 // Used for localStorage, backup files and cloud data alike.
+// National ID / passport numbers are not stored in this app (privacy). Strips them from member records,
+// including numbers typed into notes, every time data is loaded or imported.
+function stripPersonalIds(members) {
+  if (!Array.isArray(members)) return members;
+  const scrub = (txt) =>
+    String(txt || "")
+      .replace(/(passport|พาสปอร์ต|หนังสือเดินทาง)\s*(no\.?|เลขที่)?\s*[:#]?\s*[A-Z]{1,2}\s?\d{6,8}/gi, "$1")
+      .replace(/\b\d[\s-]?\d{4}[\s-]?\d{5}[\s-]?\d{2}[\s-]?\d\b/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  return members.map((m) => {
+    if (!m || typeof m !== "object") return m;
+    const { idNumber, ...rest } = m; // eslint-disable-line no-unused-vars
+    return { ...rest, notes: scrub(rest.notes) };
+  });
+}
+
 export function normalizeData(parsed) {
   const defaults = seedData();
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
@@ -580,7 +604,7 @@ export function normalizeData(parsed) {
     insuranceNotes: parsed.insuranceNotes ?? defaults.insuranceNotes,
     customBills: parsed.customBills ?? defaults.customBills,
     billStatus: parsed.billStatus ?? defaults.billStatus,
-    familyMembers: parsed.familyMembers ?? defaults.familyMembers,
+    familyMembers: stripPersonalIds(parsed.familyMembers ?? defaults.familyMembers),
     estateWill: parsed.estateWill ?? defaults.estateWill,
     estateHeirs: parsed.estateHeirs ?? defaults.estateHeirs,
     estateBusinessSuccession: parsed.estateBusinessSuccession ?? defaults.estateBusinessSuccession,
@@ -1197,7 +1221,7 @@ function WealthVitalityDashboard({ cloud = null }) {
 
   // Insurance policies with real cash value (savings/annuity/unit-link types) — term life & pure health/CI riders have none
   const insuranceCashValueTotal = useMemo(
-    () => data.insurancePolicies.filter((p) => p.status === "Active").reduce((s, p) => s + Number(p.cashSurrenderValue || 0), 0),
+    () => data.insurancePolicies.filter(policyInForce).reduce((s, p) => s + Number(p.cashSurrenderValue || 0), 0),
     [data.insurancePolicies]
   );
 
@@ -1276,11 +1300,11 @@ function WealthVitalityDashboard({ cloud = null }) {
 
   /* ---------- insurance derived ---------- */
   const totalPremium = useMemo(
-    () => data.insurancePolicies.filter((p) => p.status === "Active").reduce((s, p) => s + Number(p.premium || 0), 0),
+    () => data.insurancePolicies.filter(policyPaysPremium).reduce((s, p) => s + Number(p.premium || 0), 0),
     [data.insurancePolicies]
   );
   const activePolicyCount = useMemo(
-    () => data.insurancePolicies.filter((p) => p.status === "Active").length,
+    () => data.insurancePolicies.filter(policyInForce).length,
     [data.insurancePolicies]
   );
   const policyOwners = useMemo(() => [...new Set(data.insurancePolicies.map((p) => p.owner).filter(Boolean))], [data.insurancePolicies]);
@@ -1297,7 +1321,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     const byMonth = {};
     MONTH_ORDER.forEach((m) => (byMonth[m] = { month: m, total: 0, policies: [] }));
     let monthly = 0;
-    data.insurancePolicies.filter((p) => p.status === "Active").forEach((p) => {
+    data.insurancePolicies.filter(policyPaysPremium).forEach((p) => {
       if (p.paymentMonth === "Monthly") {
         monthly += Number(p.premium || 0) / 12;
         MONTH_ORDER.forEach((m) => {
@@ -1348,7 +1372,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     MONTH_ORDER.forEach((m) => (byMonth[m] = []));
 
     data.insurancePolicies.forEach((p) => {
-      if (!p.premium) return;
+      if (!policyPaysPremium(p)) return;
       if (p.paymentMonth === "Monthly") {
         MONTH_ORDER.forEach((m) => {
           byMonth[m].push({ key: `ins-${p.id}`, name: p.policyName, category: "ประกัน", amount: Number(p.premium) / 12, source: "insurance" });
@@ -1479,7 +1503,7 @@ function WealthVitalityDashboard({ cloud = null }) {
   const cfInsurancePremiumItems = useMemo(() => {
     const items = [];
     data.insurancePolicies.forEach((p) => {
-      if (!p.premium) return;
+      if (!policyPaysPremium(p)) return;
       let amount = null;
       if (p.paymentMonth === cfMonthAbbrev) amount = Number(p.premium);
       else if (p.paymentMonth === "Monthly") amount = Number(p.premium) / 12;
@@ -1685,7 +1709,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const cashIn = monthTx.filter((t) => t.type === "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0);
       const txOut = monthTx.filter((t) => t.type !== "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0);
       const insTotal = data.insurancePolicies.reduce((s, p) => {
-        if (!p.premium) return s;
+        if (!policyPaysPremium(p)) return s;
         if (p.paymentMonth === mAbbrev) return s + Number(p.premium);
         if (p.paymentMonth === "Monthly") return s + Number(p.premium) / 12;
         return s;
@@ -1722,7 +1746,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     const virtualYearItems = [];
     MONTH_ORDER.forEach((mAbbrev, mIdx) => {
       data.insurancePolicies.forEach((p) => {
-        if (!p.premium) return;
+        if (!policyPaysPremium(p)) return;
         let amount = null;
         if (p.paymentMonth === mAbbrev) amount = Number(p.premium);
         else if (p.paymentMonth === "Monthly") amount = Number(p.premium) / 12;
@@ -4557,7 +4581,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
   const incomeReplacementNeed = annualFamilyExpense * yearsNeeded;
   const liquidAssets = cashTotal + investmentNetWorth;
   const existingLifeCoverage = policies
-    .filter((p) => p.status === "Active" && !p.type.includes("สุขภาพ") && !p.type.includes("โรคร้าย"))
+    .filter((p) => policyInForce(p) && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย"))
     .reduce((s, p) => s + Number(p.sumAssured || 0), 0);
   const totalNeed = uncoveredDebt + incomeReplacementNeed - liquidAssets;
   const gap = totalNeed - existingLifeCoverage;
@@ -4753,31 +4777,48 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
                   <tbody>
                     {list.map((p) => (
                       <tr key={p.id}>
-                        <td style={{ color: "#8A93A0" }}>{p.company}</td>
+                        <td><EditableText value={p.company || "-"} onSave={(v) => updateItem("insurancePolicies", p.id, { company: v })} style={{ fontSize: "12.5px", color: "#8A93A0" }} /></td>
                         <td><EditableText value={p.policyName} onSave={(v) => updateItem("insurancePolicies", p.id, { policyName: v })} style={{ fontSize: "13px" }} /></td>
                         <td style={{ color: "#8A93A0", fontSize: "12.5px" }}>{p.type}</td>
-                        <td style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}>{p.startDate || "-"}</td>
-                        <td style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}>{p.maturityDate || "-"}</td>
+                        <td><EditableText allowClear placeholder="YYYY-MM-DD" value={p.startDate} onSave={(v) => updateItem("insurancePolicies", p.id, { startDate: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }} /></td>
+                        <td><EditableText allowClear placeholder="YYYY-MM-DD" value={p.maturityDate} onSave={(v) => updateItem("insurancePolicies", p.id, { maturityDate: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }} /></td>
                         <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
-                          {p.sumAssured ? Number(p.sumAssured).toLocaleString() : "-"}
+                          <EditableNumber value={p.sumAssured || 0} onSave={(v) => updateItem("insurancePolicies", p.id, { sumAssured: v })} />
                         </td>
                         <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: "#4FA37B" }}>
                           <EditableNumber value={p.cashSurrenderValue || 0} onSave={(v) => updateItem("insurancePolicies", p.id, { cashSurrenderValue: v })} />
                         </td>
                         <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
-                          {p.premium ? Number(p.premium).toLocaleString() : "-"}
+                          <EditableNumber value={p.premium || 0} onSave={(v) => updateItem("insurancePolicies", p.id, { premium: v })} />
                         </td>
-                        <td style={{ fontFamily: "JetBrains Mono", fontSize: "12.5px" }}>{p.paymentMonth}</td>
                         <td>
-                          <span
-                            className="px-2 py-0.5 rounded-full text-xs"
+                          <select
+                            value={p.paymentMonth || "-"}
+                            onChange={(e) => updateItem("insurancePolicies", p.id, { paymentMonth: e.target.value })}
+                            className="text-xs outline-none"
+                            style={{ background: "transparent", color: "#EAE7E0", fontFamily: "JetBrains Mono", border: "none" }}
+                          >
+                            {(POLICY_PAYMENT_OPTIONS.includes(p.paymentMonth) || !p.paymentMonth ? POLICY_PAYMENT_OPTIONS : [p.paymentMonth, ...POLICY_PAYMENT_OPTIONS]).map((m) => (
+                              <option key={m} value={m} style={{ background: "#151B24" }}>{m}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <select
+                            value={p.status || "Active"}
+                            onChange={(e) => updateItem("insurancePolicies", p.id, { status: e.target.value })}
+                            className="px-2 py-0.5 rounded-full text-xs outline-none"
+                            title="ปิดวงเงินสำเร็จ = ส่งเบี้ยครบแล้ว กรมธรรม์ยังมีผล (ยังนับมูลค่าเวนคืนและทุนประกัน แต่ไม่นับเบี้ย)"
                             style={{
-                              background: p.status === "Active" ? "#4FA37B22" : "#8A93A022",
-                              color: p.status === "Active" ? "#4FA37B" : "#8A93A0",
+                              background: policyInForce(p) ? "#4FA37B22" : "#8A93A022",
+                              color: policyInForce(p) ? "#4FA37B" : "#8A93A0",
+                              border: "none",
                             }}
                           >
-                            {p.status}
-                          </span>
+                            {(POLICY_STATUS_OPTIONS.includes(p.status) || !p.status ? POLICY_STATUS_OPTIONS : [p.status, ...POLICY_STATUS_OPTIONS]).map((st) => (
+                              <option key={st} value={st} style={{ background: "#151B24", color: "#EAE7E0" }}>{st}</option>
+                            ))}
+                          </select>
                         </td>
                         <td>
                           <button onClick={() => removeItem("insurancePolicies", p.id)} style={{ color: "#8A93A0" }}>
@@ -5398,10 +5439,6 @@ function FamilyTab({ members, setModal, removeItem, updateItem }) {
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3" style={{ fontSize: "12px" }}>
-                  <div>
-                    <div style={{ color: "#8A93A0" }}>เลขบัตร ปชช. / Passport</div>
-                    <EditableText value={m.idNumber || "-"} onSave={(v) => updateItem("familyMembers", m.id, { idNumber: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
-                  </div>
                   <div>
                     <div style={{ color: "#8A93A0" }} title="มีผลต่อกฎหมายสินสมรส/สินส่วนตัว">สถานภาพสมรส</div>
                     <select
@@ -6032,7 +6069,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
     if (type === "familyMember")
       return {
         fullNameTh: "", fullNameEn: "", nickname: "", relationship: "", familyRole: "member", gender: "",
-        generation: "G1", maritalStatus: "", idNumber: "",
+        generation: "G1", maritalStatus: "",
         birthDate: "", birthDateCalendar: "ad",
         bloodType: "", medicalConditions: "", emergencyContactName: "", emergencyContactPhone: "", notes: "",
       };
@@ -6186,7 +6223,6 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
         gender: form.gender,
         generation: form.generation,
         maritalStatus: form.maritalStatus,
-        idNumber: form.idNumber,
         birthDate: form.birthDate,
         birthDateCalendar: form.birthDateCalendar,
         bloodType: form.bloodType,
@@ -6551,7 +6587,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                     onChange={(e) => set("paymentMonth", e.target.value)}
                     options={["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Monthly"]}
                   />
-                  <SelectField label="สถานะ" value={form.status} onChange={(e) => set("status", e.target.value)} options={["Active", "Pending", "ปิดวงเงินสำเร็จ", "หมดอายุ"]} />
+                  <SelectField label="สถานะ" value={form.status} onChange={(e) => set("status", e.target.value)} options={POLICY_STATUS_OPTIONS} />
                 </div>
                 <InputField label="ผู้รับผลประโยชน์" value={form.beneficiary} onChange={(e) => set("beneficiary", e.target.value)} placeholder="ไม่บังคับ" />
               </>
@@ -6673,7 +6709,6 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                   </label>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
-                  <InputField label="เลขบัตร ปชช. / Passport" value={form.idNumber} onChange={(e) => set("idNumber", e.target.value)} placeholder="ไม่บังคับ" />
                   <SelectField
                     label="สถานภาพสมรส"
                     value={form.maritalStatus}
