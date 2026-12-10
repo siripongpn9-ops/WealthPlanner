@@ -330,6 +330,13 @@ function debtDueInMonth(l, year, monthIdx0) {
   return true;
 }
 
+// Two NAVs of the same fund count as different only beyond 0.2% — rounding (13.053 vs 13.0533) is not a mismatch.
+function pricesDiffer(a, b) {
+  const x = Number(a || 0), y = Number(b || 0);
+  const base = Math.max(Math.abs(x), Math.abs(y));
+  return base > 0 && Math.abs(x - y) / base > 0.002;
+}
+
 // A year typed in either calendar (2570 or 2027) → AD year, or null.
 function toAdYear(v) {
   let y = parseInt(String(v ?? "").trim(), 10);
@@ -1987,7 +1994,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const brokers = rows.map((r) => r.broker || "-");
       if (new Set(brokers).size < brokers.length) dupBroker.push(sym);
       const prices = rows.map((r) => Number(r.currentPrice || 0));
-      if (Math.max(...prices) - Math.min(...prices) > 0.0001) priceMismatch.push(`${sym} (${prices.join(" / ")})`);
+      if (pricesDiffer(Math.max(...prices), Math.min(...prices))) priceMismatch.push(`${sym} (${prices.join(" / ")})`);
     });
     if (dupBroker.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนในประเทศบันทึกซ้ำ Broker เดียวกัน: ${dupBroker.join(", ")}` });
     if (priceMismatch.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนสัญลักษณ์เดียวกันแต่ราคาไม่เท่ากัน: ${priceMismatch.join(", ")} — อัปเดตราคา หรือตรวจว่าใส่สัญลักษณ์ถูกกองไหม` });
@@ -3846,7 +3853,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                           // or rows of one symbol whose prices differ (one price is stale or the symbol is wrong).
                           const same = visibleItems.filter((o) => o.id !== it.id && o.symbol && o.symbol === it.symbol);
                           const dupBroker = same.some((o) => (o.broker || "-") === (it.broker || "-"));
-                          const priceDiff = same.some((o) => Math.abs(Number(o.currentPrice || 0) - Number(it.currentPrice || 0)) > 0.0001);
+                          const priceDiff = same.some((o) => pricesDiffer(o.currentPrice, it.currentPrice));
                           if (!dupBroker && !priceDiff) return null;
                           const msg = dupBroker
                             ? "สัญลักษณ์และ Broker ซ้ำกับอีกแถว — อาจบันทึกซ้ำ"
