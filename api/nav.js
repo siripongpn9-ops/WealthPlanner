@@ -48,6 +48,37 @@ async function secGetAll(path, maxPages = 6) {
 
 const norm = (s) => String(s || "").trim().toUpperCase();
 
+// ---- Finnomena (daily, but not an official API — may change without notice) ----
+const FN = "https://www.finnomena.com/fn3/api/fund/v2/public";
+const FN_HEADERS = {
+  Accept: "application/json",
+  "User-Agent": "Mozilla/5.0 (WealthVitality personal dashboard)",
+  Referer: "https://www.finnomena.com/",
+};
+let fnIndex = null; // short_code -> fund_id
+let fnIndexAt = 0;
+
+async function fnFundId(symbol) {
+  if (!fnIndex || Date.now() - fnIndexAt > 12 * 3600 * 1000) {
+    const res = await fetch(`${FN}/funds`, { headers: FN_HEADERS });
+    if (!res.ok) throw new Error(`Finnomena ${res.status}`);
+    const body = await res.json();
+    fnIndex = new Map((body.data || []).map((f) => [norm(f.short_code), f.fund_id]));
+    fnIndexAt = Date.now();
+  }
+  return fnIndex.get(symbol) || null;
+}
+
+async function fnLatest(symbol) {
+  const id = await fnFundId(symbol);
+  if (!id) return null;
+  const res = await fetch(`${FN}/funds/${id}/latest`, { headers: FN_HEADERS });
+  if (!res.ok) throw new Error(`Finnomena ${res.status}`);
+  const d = (await res.json()).data;
+  if (!d || d.value == null) return null;
+  return { nav: Number(d.value), date: String(d.date).slice(0, 10), source: "finnomena" };
+}
+
 // A symbol is either a fund's abbreviation (proj_abbr_name) or one of its share classes (fund_class_name, e.g. GOLD-RMF-A).
 async function resolve(symbol) {
   if (projCache.has(symbol)) return projCache.get(symbol);
@@ -98,10 +129,6 @@ async function latestNav(info, symbol) {
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "s-maxage=1800, stale-while-revalidate=3600");
-  if (!keys().length) {
-    res.status(500).json({ error: "no_api_key", message: "ยังไม่ได้ตั้งค่า SEC_API_KEY ใน Vercel" });
-    return;
-  }
   const symbols = [...new Set(String(req.query.symbols || "").split(",").map(norm).filter(Boolean))].slice(0, MAX_SYMBOLS);
   if (!symbols.length) {
     res.status(400).json({ error: "no_symbols" });
@@ -110,6 +137,21 @@ export default async function handler(req, res) {
   const results = {};
   // One symbol at a time — the SEC API answers parallel bursts with empty responses.
   for (const sym of symbols) {
+    // 1) Finnomena: daily NAV
+    try {
+      const fn = await fnLatest(sym);
+      if (fn) {
+        results[sym] = fn;
+        continue;
+      }
+    } catch (e) {
+      results[sym] = { error: "finnomena_error", message: String(e.message || e) };
+    }
+    // 2) SEC Thailand (official, but lags about two weeks and misses some funds)
+    if (!keys().length) {
+      if (!results[sym]) results[sym] = { error: "not_found" };
+      continue;
+    }
     try {
       const info = await resolve(sym);
       if (!info) {
@@ -118,7 +160,7 @@ export default async function handler(req, res) {
       }
       const nav = await latestNav(info, sym);
       if (nav?.ambiguous) results[sym] = { error: "ambiguous_class", classes: nav.ambiguous, proj_id: info.proj_id };
-      else results[sym] = nav ? { ...nav, proj_id: info.proj_id, name: info.name } : { error: "no_nav", proj_id: info.proj_id };
+      else results[sym] = nav ? { ...nav, source: "sec", proj_id: info.proj_id, name: info.name } : { error: "no_nav", proj_id: info.proj_id };
     } catch (e) {
       results[sym] = { error: "api_error", message: String(e.message || e) };
     }

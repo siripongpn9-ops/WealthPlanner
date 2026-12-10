@@ -3779,9 +3779,9 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
         // A price typed before dates were kept counts as about 5 days old.
         const current = it.navDate || it.priceDate || new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 10);
         if (r && r.nav && r.date < current) {
-          stale.push(`${it.symbol} (ก.ล.ต. มีถึง ${r.date.slice(8, 10)}/${r.date.slice(5, 7)})`);
+          stale.push(`${it.symbol} (มีถึง ${r.date.slice(8, 10)}/${r.date.slice(5, 7)})`);
         } else if (r && r.nav) {
-          updateItem(removeKey, it.id, { currentPrice: r.nav, navDate: r.date });
+          updateItem(removeKey, it.id, { currentPrice: r.nav, navDate: r.date, navSource: r.source || "" });
           ok++;
         } else if (it.symbol) {
           failed.push(r?.classes?.length ? `${it.symbol} (กองนี้มีหลายคลาส ให้ใช้ชื่อคลาส เช่น ${r.classes.slice(0, 4).join(" / ")})` : it.symbol);
@@ -3855,7 +3855,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                 disabled={navStatus?.loading}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs"
                 style={{ background: "#1E2A38", border: "1px solid #2A3949", color: "#EAE7E0" }}
-                title="ดึง NAV ล่าสุดที่ประกาศจาก ก.ล.ต. (SEC Open Data)"
+                title="ดึง NAV ล่าสุด (Finnomena ก่อน ถ้าไม่มีใช้ ก.ล.ต.)"
               >
                 <TrendingUp size={13} />
                 {navStatus?.loading ? "กำลังดึง NAV..." : "ดึง NAV ทั้งหมด"}
@@ -3883,7 +3883,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
               <div className="mb-2" style={{ fontSize: "11px", color: navStatus.error ? "#C1554A" : navStatus.failed?.length ? "#C9A227" : "#4FA37B" }}>
                 {navStatus.error
                   ? navStatus.error
-                  : `อัปเดต NAV แล้ว ${navStatus.ok} แถว${navStatus.stale?.length ? ` · ข้ามเพราะราคาที่กรอกไว้ใหม่กว่า: ${navStatus.stale.join(", ")}` : ""}${navStatus.failed?.length ? ` · ก.ล.ต. ไม่มี NAV ล่าสุด: ${navStatus.failed.join(", ")}` : ""}`}
+                  : `อัปเดต NAV แล้ว ${navStatus.ok} แถว${navStatus.stale?.length ? ` · ข้ามเพราะราคาที่มีอยู่ใหม่กว่า: ${navStatus.stale.join(", ")}` : ""}${navStatus.failed?.length ? ` · หา NAV ไม่ได้: ${navStatus.failed.join(", ")}` : ""}`}
               </div>
             )}
             <table>
@@ -3961,7 +3961,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                         {currencySymbol}{Math.round(value).toLocaleString()}
                         {enableNavFetch && (it.navDate || it.priceDate) && (
-                          <div style={{ fontSize: "9.5px", color: "#8A93A0" }} title={it.navDate ? "NAV จาก ก.ล.ต." : "ราคาที่กรอกเอง"}>
+                          <div style={{ fontSize: "9.5px", color: "#8A93A0" }} title={it.navDate ? (it.navSource === "finnomena" ? "NAV จาก Finnomena" : "NAV จาก ก.ล.ต.") : "ราคาที่กรอกเอง"}>
                             {it.navDate ? `NAV ${it.navDate.slice(8, 10)}/${it.navDate.slice(5, 7)}` : `กรอก ${it.priceDate.slice(8, 10)}/${it.priceDate.slice(5, 7)}`}
                           </div>
                         )}
