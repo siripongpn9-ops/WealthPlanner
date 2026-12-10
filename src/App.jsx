@@ -4028,6 +4028,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                   <th style={{ textAlign: "right" }}>ต้นทุนเฉลี่ย</th><th style={{ textAlign: "right" }}>ราคาปัจจุบัน</th>
                   <th style={{ textAlign: "right" }}>มูลค่า</th><th style={{ textAlign: "right" }}>กำไร/ขาดทุน</th>
                   <th style={{ textAlign: "right" }}>เป้าหมาย%</th><th style={{ textAlign: "right" }}>สัดส่วนจริง</th><th style={{ textAlign: "right" }}>Drift</th>
+                  <th style={{ textAlign: "right" }} title="เงินปันผลรวมต่อปีของทั้งตำแหน่งนี้ (ก่อนหักภาษี) — แตะเพื่อแก้">ปันผล/ปี</th>
                   <th style={{ textAlign: "right" }}>DCA/เดือน</th><th></th>
                 </tr>
               </thead>
@@ -4109,6 +4110,12 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: "#8A93A0" }}>{it.weightPct.toFixed(1)}%</td>
                       <td style={{ textAlign: "right" }}><DriftBadge drift={it.drift} /></td>
+                      <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: "#8A93A0" }}>
+                        {currencySymbol}<EditableNumber value={it.dividendYr || 0} onSave={(v) => updateItem(removeKey, it.id, { dividendYr: v })} />
+                        {Number(it.dividendYr) > 0 && Number(it.units) * Number(it.currentPrice) > 0 && (
+                          <div style={{ fontSize: "10px" }}>{((Number(it.dividendYr) / (Number(it.units) * Number(it.currentPrice))) * 100).toFixed(2)}%</div>
+                        )}
+                      </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: "#8A93A0" }}>
                         <EditableNumber value={it.dcaMonth || 0} onSave={(v) => updateItem(removeKey, it.id, { dcaMonth: v })} />
                       </td>
