@@ -151,7 +151,7 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
 // respecting the explicit AD/BE toggle. Falls back to legacy birthYear field if no date given.
 function calcAgeFromBirthDate(birthDate, calendarSystem, fallbackBirthYear) {
   const str = String(birthDate ?? "").trim();
-  const toAdYear = (y) => (calendarSystem === "be" ? y - 543 : y);
+  const toAdYear = (y) => (calendarSystem === "be" || y > 2400 ? y - 543 : y);
   const ageFromExactDate = (adYear, month1to12, day) => {
     const bDate = new Date(adYear, month1to12 - 1, day);
     const today = new Date();
@@ -191,14 +191,12 @@ function addMonthsToDate(baseDate, months) {
   return d;
 }
 
-// year: "be" (พ.ศ., default for Thai UI) or "ad" (ค.ศ.)
-function formatDebtFreeDate(months, { capped = false, feasible = true, yearSystem = "be" } = {}) {
+// The whole app shows years in ค.ศ. (AD).
+function formatDebtFreeDate(months, { capped = false, feasible = true, yearSystem = "ad" } = {}) {
   if (!months) return "ปลอดหนี้แล้ว";
   if (capped || !feasible || months >= DEBT_SIM_MAX_MONTHS) return "เกิน 50 ปี — ควรเพิ่มเงินโปะ";
   const d = addMonthsToDate(new Date(), months);
-  const year = yearSystem === "ad" ? d.getFullYear() : d.getFullYear() + 543;
-  const yearLabel = yearSystem === "ad" ? "ค.ศ." : "พ.ศ.";
-  return `${DEBT_FREE_MONTH_NAMES[d.getMonth()]} ${year} (${yearLabel})`;
+  return `${DEBT_FREE_MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
 }
 
 /**
@@ -680,7 +678,8 @@ function calcXIRR(cashflows) {
 
 const monthLabel = (dateStr) => {
   const d = new Date(dateStr);
-  return d.toLocaleDateString("th-TH", { month: "short", year: "2-digit" });
+  if (Number.isNaN(d.getTime())) return String(dateStr || "");
+  return `${MONTH_TH[MONTH_ORDER[d.getMonth()]]} ${d.getFullYear()}`;
 };
 
 /* ---------------- default seed data ---------------- */
@@ -760,9 +759,40 @@ function stripPersonalIds(members) {
   });
 }
 
+// The app shows every year in ค.ศ. Older data typed in พ.ศ. (years above 2400) is converted once on load.
+const adYearNum = (v) => {
+  if (v === null || v === undefined || v === "") return v;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 2400 ? n - 543 : v;
+};
+const adDateStr = (v) => {
+  if (typeof v !== "string") return v;
+  return v
+    .replace(/^(\d{4})(?=[-/.])/, (y) => (Number(y) > 2400 ? String(Number(y) - 543) : y))
+    .replace(/([-/.])(\d{4})$/, (all, sep, y) => (Number(y) > 2400 ? sep + (Number(y) - 543) : all));
+};
+function migrateYearsToAd(d) {
+  const mapList = (list, fn) => (Array.isArray(list) ? list.map(fn) : list);
+  return {
+    ...d,
+    liabilities: mapList(d.liabilities, (l) => ({ ...l, startDate: adDateStr(l.startDate), maturityDate: adDateStr(l.maturityDate), endYear: adYearNum(l.endYear) })),
+    insurancePolicies: mapList(d.insurancePolicies, (p) => ({ ...p, startDate: adDateStr(p.startDate), maturityDate: adDateStr(p.maturityDate), premiumEndYear: adYearNum(p.premiumEndYear) })),
+    netWorthSnapshots: mapList(d.netWorthSnapshots, (r) => ({ ...r, year: adYearNum(r.year) })),
+    customBills: mapList(d.customBills, (b) => ({ ...b, startYear: adYearNum(b.startYear), endYear: adYearNum(b.endYear) })),
+    familyMembers: mapList(d.familyMembers, (m) => {
+      if (m.birthDateCalendar !== "be") return { ...m, birthDate: adDateStr(m.birthDate) };
+      const bd = String(m.birthDate || "").replace(/(\d{4})/, (y) => String(Number(y) - 543));
+      return { ...m, birthDate: bd, birthDateCalendar: "ad" };
+    }),
+  };
+}
+
 export function normalizeData(parsed) {
   const defaults = seedData();
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
+  return migrateYearsToAd(normalizeDataRaw(parsed, defaults));
+}
+function normalizeDataRaw(parsed, defaults) {
   return {
     assets: parsed.assets ?? defaults.assets,
     liabilities: parsed.liabilities ?? defaults.liabilities,
@@ -2068,9 +2098,9 @@ function WealthVitalityDashboard({ cloud = null }) {
     const series = findRenewableSeries(data.transactions, year);
     const items = series.flatMap((x) => x.items);
     if (!items.length) return;
-    if (!window.confirm(`สร้างรายการประจำของปี ${year + 543} จำนวน ${series.length} รายการ (${items.length} งวด) ตามยอดเดิม?\nแก้หรือลบทีละงวดได้ภายหลัง`)) return;
+    if (!window.confirm(`สร้างรายการประจำของปี ${year} จำนวน ${series.length} รายการ (${items.length} งวด) ตามยอดเดิม?\nแก้หรือลบทีละงวดได้ภายหลัง`)) return;
     setData((d) => ({ ...d, transactions: [...d.transactions, ...items.map((t) => ({ ...t, id: uid() }))] }));
-    showToast(`ต่อรายการประจำไปปี ${year + 543} แล้ว (${items.length} งวด)`);
+    showToast(`ต่อรายการประจำไปปี ${year} แล้ว (${items.length} งวด)`);
   }
 
   function addOffshoreLot(stockId, lot) {
@@ -2209,7 +2239,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       return;
     }
     updateItem("customBills", id, { endYear: year - 1 });
-    showToast(`หยุดรายการ "${b.name}" ตั้งแต่ปี ${year + 543} — ปีก่อนหน้ายังเก็บไว้`);
+    showToast(`หยุดรายการ "${b.name}" ตั้งแต่ปี ${year} — ปีก่อนหน้ายังเก็บไว้`);
   }
   function setField(key, value) {
     setData((d) => ({ ...d, [key]: value }));
@@ -3051,7 +3081,7 @@ function OverviewTab({ alerts = [], netWorthGrowthBase, setField, onClearNetWort
 
       <Card className="p-5">
         <div className="flex items-center justify-between mb-1 flex-wrap gap-2">
-          <div style={{ fontFamily: "Fraunces", fontSize: "1.02rem" }}>Annual Summary · สรุปรายปี {annualSummary.year + 543}</div>
+          <div style={{ fontFamily: "Fraunces", fontSize: "1.02rem" }}>Annual Summary · สรุปรายปี {annualSummary.year}</div>
           <span className="px-2 py-0.5 rounded-full" style={{ background: "#5B84B122", color: "#5B84B1", fontSize: "9.5px" }}>
             เชื่อมจากแท็บกระแสเงินสด
           </span>
@@ -3122,7 +3152,7 @@ function NetWorthHistoryCard({ snapshots, setModal, removeItem, updateItem }) {
           <Plus size={12} /> เพิ่มปี
         </button>
       </div>
-      <div style={{ fontSize: "10.5px", color: "#8A93A0", marginBottom: 12 }}>บันทึกยอดสินทรัพย์รวม/หนี้สินรวมแต่ละปี (พ.ศ.) เพื่อเทียบการเติบโตระยะยาว</div>
+      <div style={{ fontSize: "10.5px", color: "#8A93A0", marginBottom: 12 }}>บันทึกยอดสินทรัพย์รวม/หนี้สินรวมแต่ละปี (ค.ศ.) เพื่อเทียบการเติบโตระยะยาว</div>
       {withDerived.length ? (
         <>
           {cagr !== null && (
@@ -3140,7 +3170,7 @@ function NetWorthHistoryCard({ snapshots, setModal, removeItem, updateItem }) {
             <table>
               <thead>
                 <tr>
-                  <th>ปี (พ.ศ.)</th>
+                  <th>ปี</th>
                   <th style={{ textAlign: "right" }}>สินทรัพย์รวม</th>
                   <th style={{ textAlign: "right" }}>หนี้สินรวม</th>
                   <th style={{ textAlign: "right" }}>Net Worth</th>
@@ -3413,7 +3443,7 @@ function PortfolioOverview({ netWorthForGoal, investmentNetWorth, investmentCost
             </div>
           )}
           <span style={{ fontSize: "10.5px", color: "#8A93A0" }}>
-            {liveRates.status === "loading" ? "กำลังอัปเดต..." : liveRates.status === "error" ? liveRates.error : liveRates.updatedAt ? `อัปเดตล่าสุด: ${new Date(liveRates.updatedAt).toLocaleString("th-TH")}` : ""}
+            {liveRates.status === "loading" ? "กำลังอัปเดต..." : liveRates.status === "error" ? liveRates.error : liveRates.updatedAt ? `อัปเดตล่าสุด: ${new Date(liveRates.updatedAt).toLocaleString("th-TH-u-ca-gregory")}` : ""}
           </span>
         </div>
       </Card>
@@ -4360,7 +4390,7 @@ function shiftMonthKey(monthKey, delta) {
 }
 function monthKeyLabel(monthKey) {
   const [y, m] = monthKey.split("-").map(Number);
-  return `${MONTH_TH[MONTH_ORDER[m - 1]]} ${y + 543}`;
+  return `${MONTH_TH[MONTH_ORDER[m - 1]]} ${y}`;
 }
 
 function SankeyNode({ x, y, width, height, payload }) {
@@ -4504,7 +4534,7 @@ function CashflowTab({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <div style={{ fontFamily: "Fraunces", fontSize: "1.05rem", color: "#C9A227" }}>
-                รายการประจำ {renewableSeries.length} รายการ ยังไม่ได้ต่อไปปี {renewTargetYear + 543}
+                รายการประจำ {renewableSeries.length} รายการ ยังไม่ได้ต่อไปปี {renewTargetYear}
               </div>
               <div style={{ fontSize: "11.5px", color: "#8A93A0", marginTop: 4, lineHeight: 1.6 }}>
                 {renewableSeries.map((x) => `${x.name} ${fmtTHB(x.amount)}`).join(" · ")}
@@ -4515,7 +4545,7 @@ function CashflowTab({
               className="px-4 py-2 rounded-lg text-sm shrink-0"
               style={{ background: "#C9A227", color: "#101820", fontWeight: 600 }}
             >
-              ต่อไปปี {renewTargetYear + 543}
+              ต่อไปปี {renewTargetYear}
             </button>
           </div>
         </Card>
@@ -4525,7 +4555,7 @@ function CashflowTab({
       <Card className="p-6">
         <div className="flex items-center justify-between mb-1 flex-wrap gap-2">
           <div>
-            <div style={{ fontFamily: "Fraunces", fontSize: "1.1rem" }}>ภาพรวมกระแสเงินสดทั้งปี {Number(cashflowMonth.slice(0, 4)) + 543}</div>
+            <div style={{ fontFamily: "Fraunces", fontSize: "1.1rem" }}>ภาพรวมกระแสเงินสดทั้งปี {Number(cashflowMonth.slice(0, 4))}</div>
             <div style={{ fontSize: "11px", color: "#8A93A0" }}>เทียบเงินเข้ากับเงินออกแต่ละเดือน (รวมธุรกรรม + เบี้ยประกัน + ผ่อนหนี้) แตะเดือนเพื่อดูรายละเอียด</div>
           </div>
           <div className="text-right">
@@ -4816,7 +4846,7 @@ function MonthlyBillsTab({ removeBillFromYear, monthlyBillsByMonth, monthlyBills
   const summary = monthlyBillsSummary.find((m) => m.month === activeMonth);
   const yearTotal = monthlyBillsSummary.reduce((s, m) => s + m.total, 0);
   const yearPaid = monthlyBillsSummary.reduce((s, m) => s + m.paidTotal, 0);
-  const yearLabel = (y) => `${y + 543}`;
+  const yearLabel = (y) => `${y}`;
   const statusOf = (y) => (y < currentYear ? { text: "ย้อนหลัง", color: "#8A93A0" } : y === currentYear ? { text: "ปีนี้", color: "#4FA37B" } : { text: "แผน", color: "#C9A227" });
   const st = statusOf(year);
   const maxOverview = Math.max(...yearOverview.map((y) => y.total), 1);
@@ -4847,7 +4877,7 @@ function MonthlyBillsTab({ removeBillFromYear, monthlyBillsByMonth, monthlyBills
             >
               {Array.from({ length: maxYear - minYear + 1 }, (_, i) => minYear + i).map((y) => (
                 <option key={y} value={y}>
-                  ปี {yearLabel(y)} ({y}){y === currentYear ? " · ปีนี้" : ""}
+                  ปี {yearLabel(y)}{y === currentYear ? " · ปีนี้" : ""}
                 </option>
               ))}
             </select>
@@ -5294,7 +5324,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
           </button>
           {showFormula && (
             <div className="p-3 rounded-xl mb-3" style={{ background: "#101820", border: "1px solid #1E2A38", fontFamily: "JetBrains Mono", fontSize: "11.5px", color: "#EAE7E0", lineHeight: 1.9 }}>
-              <div style={{ color: "#8A93A0", fontFamily: "Inter" }}>① ค่าใช้จ่ายครอบครัวต่อปี (จาก Annual Summary ปี {annualSummary.year + 543})</div>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter" }}>① ค่าใช้จ่ายครอบครัวต่อปี (จาก Annual Summary ปี {annualSummary.year})</div>
               <div>  รายจ่ายคงที่ {fmtTHB(annualSummary.totalFixedExpenses)} + รายจ่ายผันแปร {fmtTHB(annualSummary.totalVariableExpenses)}</div>
               <div>  − ค่าผ่อนหนี้ {fmtTHB(annualSummary.totalDebtPayments || 0)} (นับในข้อ ③ แทน){annualSummary.totalTax ? ` − ภาษีที่กันไว้ ${fmtTHB(annualSummary.totalTax)} (หยุดพร้อมรายได้)` : ""}</div>
               <div>  = <b>{fmtTHB(annualFamilyExpense)}</b> /ปี <span style={{ color: "#8A93A0", fontFamily: "Inter" }}>(ไม่รวมเงินลงทุน/DCA)</span></div>
@@ -6123,16 +6153,6 @@ function FamilyTab({ members, setModal, removeItem, updateItem }) {
                     <div style={{ color: "#8A93A0" }}>วันเดือนปีเกิด</div>
                     <div className="flex items-center gap-1">
                       <EditableText value={m.birthDate || "-"} onSave={(v) => updateItem("familyMembers", m.id, { birthDate: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
-                      <select
-                        value={m.birthDateCalendar || "ad"}
-                        onChange={(e) => updateItem("familyMembers", m.id, { birthDateCalendar: e.target.value })}
-                        className="text-xs outline-none"
-                        style={{ background: "transparent", color: "#8A93A0", border: "none" }}
-                        title="ระบุว่าปีที่กรอกเป็น ค.ศ. หรือ พ.ศ."
-                      >
-                        <option value="ad">ค.ศ.</option>
-                        <option value="be">พ.ศ.</option>
-                      </select>
                     </div>
                   </div>
                   <div>
@@ -6254,7 +6274,7 @@ function DebtTab({
       : "avalanche";
 
   const rankLabels = ["1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th"];
-  const [yearSystem, setYearSystem] = useState("be"); // "be" พ.ศ. or "ad" ค.ศ.
+  const yearSystem = "ad";
 
   return (
     <div className="flex flex-col gap-8">
@@ -6263,14 +6283,6 @@ function DebtTab({
         <div>
           <div className="flex items-center gap-2 flex-wrap" style={{ fontSize: "12px", color: "#8A93A0", letterSpacing: "0.05em", textTransform: "uppercase" }}>
             <Flame size={13} color="#C9A227" /> วันที่ปลดหนี้ (โดยประมาณ)
-            <button
-              onClick={() => setYearSystem((y) => (y === "be" ? "ad" : "be"))}
-              className="px-1.5 py-0.5 rounded-full normal-case"
-              style={{ background: "#1E2A38", border: "1px solid #2A3949", color: "#8A93A0", fontSize: "10px", letterSpacing: 0 }}
-              title="สลับ พ.ศ. / ค.ศ."
-            >
-              {yearSystem === "be" ? "พ.ศ." : "ค.ศ."} ⇄
-            </button>
           </div>
           <div style={{ fontFamily: "Fraunces", fontSize: "2.2rem", fontWeight: 500, lineHeight: 1.15, marginTop: 6 }}>
             {activeDebtsCount === 0
@@ -6432,7 +6444,7 @@ function DebtTab({
                 !isPaidOff && contractEndIdx !== null && (estEndIdx === null ? standalone.feasible === false : estEndIdx - contractEndIdx > 12);
               const contractEndLabel =
                 contractEndIdx !== null
-                  ? `${DEBT_FREE_MONTH_NAMES[contractEndIdx % 12]} ${Math.floor(contractEndIdx / 12) + (yearSystem === "ad" ? 0 : 543)}`
+                  ? `${DEBT_FREE_MONTH_NAMES[contractEndIdx % 12]} ${Math.floor(contractEndIdx / 12)}`
                   : "";
               return (
                 <div key={l.id} className="p-4 rounded-xl" style={{ background: "#101820", border: `1px solid ${isPaidOff ? "#4FA37B44" : "#1E2A38"}`, opacity: isPaidOff ? 0.6 : 1 }}>
@@ -6626,7 +6638,7 @@ function DebtTab({
                     )}
                     <div>
                       <div style={{ color: "#8A93A0" }}>สิ้นสุด (ระบุปี)</div>
-                      <EditableText allowClear placeholder="เช่น 2056 หรือ 2599" value={l.endYear || "-"} onSave={(v) => updateItem("liabilities", l.id, { endYear: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
+                      <EditableText allowClear placeholder="เช่น 2056" value={l.endYear || "-"} onSave={(v) => updateItem("liabilities", l.id, { endYear: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
                     </div>
                   </div>
                   {(l.notes || true) && (
@@ -7289,7 +7301,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                   <InputField label="วันเริ่มต้น" type="date" value={form.startDate} onChange={(e) => set("startDate", e.target.value)} />
                   <InputField label="วันครบกำหนด" type="date" value={form.maturityDate} onChange={(e) => set("maturityDate", e.target.value)} />
                 </div>
-                <InputField label="จ่ายเบี้ยถึงปี (พ.ศ. หรือ ค.ศ. — ไม่บังคับ)" type="number" value={form.premiumEndYear} onChange={(e) => set("premiumEndYear", e.target.value)} placeholder="เช่น 2570" />
+                <InputField label="จ่ายเบี้ยถึงปี (ค.ศ. — ไม่บังคับ)" type="number" value={form.premiumEndYear} onChange={(e) => set("premiumEndYear", e.target.value)} placeholder="เช่น 2027" />
                 <div className="grid grid-cols-2 gap-3">
                   <InputField label="ทุนประกัน (บาท)" type="number" value={form.sumAssured} onChange={(e) => set("sumAssured", e.target.value)} placeholder="0" />
                   <InputField label="เบี้ยประกัน/ปี (บาท)" type="number" value={form.premium} onChange={(e) => set("premium", e.target.value)} placeholder="0" />
@@ -7421,26 +7433,12 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                     ))}
                   </select>
                 </label>
-                <div className="grid grid-cols-[1fr_auto] gap-3 items-end">
-                  <InputField
-                    label="วันเดือนปีเกิด"
-                    value={form.birthDate}
-                    onChange={(e) => set("birthDate", e.target.value)}
-                    placeholder="เช่น 15/03/2533 — ใช้คำนวณอายุอัตโนมัติ"
-                  />
-                  <label className="flex flex-col gap-1.5 text-xs" style={{ color: "#8A93A0", fontFamily: "Inter" }}>
-                    ปฏิทิน
-                    <select
-                      value={form.birthDateCalendar}
-                      onChange={(e) => set("birthDateCalendar", e.target.value)}
-                      className="px-3 py-2 rounded-lg outline-none text-sm"
-                      style={{ background: "#101820", border: "1px solid #2A3949", color: "#EAE7E0", fontFamily: "Inter" }}
-                    >
-                      <option value="ad">ค.ศ.</option>
-                      <option value="be">พ.ศ.</option>
-                    </select>
-                  </label>
-                </div>
+                <InputField
+                  label="วันเดือนปีเกิด (ค.ศ.)"
+                  value={form.birthDate}
+                  onChange={(e) => set("birthDate", e.target.value)}
+                  placeholder="เช่น 15/03/1990 — ใช้คำนวณอายุอัตโนมัติ"
+                />
                 <div className="grid grid-cols-2 gap-3">
                   <SelectField
                     label="สถานภาพสมรส"
@@ -7527,7 +7525,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
             )}
             {type === "netWorthSnapshot" && (
               <>
-                <InputField label="ปี (พ.ศ.)" type="number" value={form.year} onChange={(e) => set("year", e.target.value)} placeholder="เช่น 2569" />
+                <InputField label="ปี (ค.ศ.)" type="number" value={form.year} onChange={(e) => set("year", e.target.value)} placeholder="เช่น 2026" />
                 <InputField label="สินทรัพย์รวมปีนั้น (บาท)" type="number" value={form.totalAssets} onChange={(e) => set("totalAssets", e.target.value)} placeholder="0" />
                 <InputField label="หนี้สินรวมปีนั้น (บาท)" type="number" value={form.totalLiabilities} onChange={(e) => set("totalLiabilities", e.target.value)} placeholder="0" />
                 <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>Net Worth และ % การเติบโตจะคำนวณให้อัตโนมัติ</div>

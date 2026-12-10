@@ -45,7 +45,7 @@ function deviceLabel() {
 function fmtTime(iso) {
   if (!iso) return "-";
   try {
-    return new Date(iso).toLocaleString("th-TH", { dateStyle: "medium", timeStyle: "short" });
+    return new Date(iso).toLocaleString("th-TH-u-ca-gregory", { dateStyle: "medium", timeStyle: "short" });
   } catch (e) {
     return iso;
   }
