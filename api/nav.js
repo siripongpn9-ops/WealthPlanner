@@ -102,6 +102,12 @@ export default async function handler(req, res) {
     res.status(500).json({ error: "no_api_key", message: "ยังไม่ได้ตั้งค่า SEC_API_KEY ใน Vercel" });
     return;
   }
+  // Diagnostics: /api/nav?raw=<path after /v2/fund/> returns one raw page (no key is ever returned).
+  if (req.query.raw) {
+    const raw = await secGet(`/v2/fund/${String(req.query.raw).replace(/^\/+/, "")}`).catch((e) => ({ error: String(e.message || e) }));
+    res.status(200).json(raw);
+    return;
+  }
   const symbols = [...new Set(String(req.query.symbols || "").split(",").map(norm).filter(Boolean))].slice(0, MAX_SYMBOLS);
   if (!symbols.length) {
     res.status(400).json({ error: "no_symbols" });
