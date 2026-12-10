@@ -81,7 +81,7 @@ function isoDaysAgo(n) {
 }
 
 async function latestNav(info, symbol) {
-  const params = new URLSearchParams({ page_size: "100", proj_id: info.proj_id, start_nav_date: isoDaysAgo(10), end_nav_date: isoDaysAgo(0) });
+  const params = new URLSearchParams({ page_size: "100", proj_id: info.proj_id, start_nav_date: isoDaysAgo(45), end_nav_date: isoDaysAgo(0) });
   if (info.fund_class_name) params.set("fund_class_name", info.fund_class_name);
   let rows = (await secGetAll(`/v2/fund/daily-info/nav?${params.toString()}`)).filter((r) => r.last_val != null);
   // A multi-class fund returns every class — keep the one that matches the symbol when we can tell.
@@ -100,12 +100,6 @@ export default async function handler(req, res) {
   res.setHeader("Cache-Control", "s-maxage=1800, stale-while-revalidate=3600");
   if (!keys().length) {
     res.status(500).json({ error: "no_api_key", message: "ยังไม่ได้ตั้งค่า SEC_API_KEY ใน Vercel" });
-    return;
-  }
-  // Diagnostics: /api/nav?raw=<path after /v2/fund/> returns one raw page (no key is ever returned).
-  if (req.query.raw) {
-    const raw = await secGet(`/v2/fund/${String(req.query.raw).replace(/^\/+/, "")}`).catch((e) => ({ error: String(e.message || e) }));
-    res.status(200).json(raw);
     return;
   }
   const symbols = [...new Set(String(req.query.symbols || "").split(",").map(norm).filter(Boolean))].slice(0, MAX_SYMBOLS);
