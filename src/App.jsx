@@ -3771,17 +3771,23 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
         return;
       }
       const failed = [];
+      const stale = [];
       let ok = 0;
       items.forEach((it) => {
         const r = body.results?.[String(it.symbol || "").trim().toUpperCase()];
-        if (r && r.nav) {
+        // Never replace a newer price with an older NAV (the SEC data can lag by a couple of weeks).
+        // A price typed before dates were kept counts as about 5 days old.
+        const current = it.navDate || it.priceDate || new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 10);
+        if (r && r.nav && r.date < current) {
+          stale.push(`${it.symbol} (ก.ล.ต. มีถึง ${r.date.slice(8, 10)}/${r.date.slice(5, 7)})`);
+        } else if (r && r.nav) {
           updateItem(removeKey, it.id, { currentPrice: r.nav, navDate: r.date });
           ok++;
         } else if (it.symbol) {
           failed.push(r?.classes?.length ? `${it.symbol} (กองนี้มีหลายคลาส ให้ใช้ชื่อคลาส เช่น ${r.classes.slice(0, 4).join(" / ")})` : it.symbol);
         }
       });
-      setNavStatus({ ok, failed: [...new Set(failed)] });
+      setNavStatus({ ok, failed: [...new Set(failed)], stale: [...new Set(stale)] });
     } catch (e) {
       setNavStatus({ error: "เชื่อมต่อไม่ได้ — ลองใหม่อีกครั้ง" });
     }
@@ -3877,7 +3883,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
               <div className="mb-2" style={{ fontSize: "11px", color: navStatus.error ? "#C1554A" : navStatus.failed?.length ? "#C9A227" : "#4FA37B" }}>
                 {navStatus.error
                   ? navStatus.error
-                  : `อัปเดต NAV แล้ว ${navStatus.ok} แถว${navStatus.failed?.length ? ` · หาไม่เจอ: ${navStatus.failed.join(", ")} (ตรวจว่าสัญลักษณ์ตรงกับชื่อย่อกองทุน/ชื่อคลาสของ ก.ล.ต.)` : ""}`}
+                  : `อัปเดต NAV แล้ว ${navStatus.ok} แถว${navStatus.stale?.length ? ` · ข้ามเพราะราคาที่กรอกไว้ใหม่กว่า: ${navStatus.stale.join(", ")}` : ""}${navStatus.failed?.length ? ` · ก.ล.ต. ไม่มี NAV ล่าสุด: ${navStatus.failed.join(", ")}` : ""}`}
               </div>
             )}
             <table>
@@ -3939,7 +3945,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                         <span className="flex items-center gap-1 justify-end">
-                          <EditableNumber value={it.currentPrice} onSave={(v) => updateItem(removeKey, it.id, { currentPrice: v, navDate: null })} />
+                          <EditableNumber value={it.currentPrice} onSave={(v) => updateItem(removeKey, it.id, { currentPrice: v, navDate: null, priceDate: todayStr() })} />
                           {enableLivePrice && it.symbol && (
                             <button
                               onClick={() => fetchOne(it)}
@@ -3954,8 +3960,10 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                         {currencySymbol}{Math.round(value).toLocaleString()}
-                        {enableNavFetch && it.navDate && (
-                          <div style={{ fontSize: "9.5px", color: "#8A93A0" }} title="วันที่ของ NAV ที่ใช้คำนวณ">NAV {it.navDate.slice(8, 10)}/{it.navDate.slice(5, 7)}</div>
+                        {enableNavFetch && (it.navDate || it.priceDate) && (
+                          <div style={{ fontSize: "9.5px", color: "#8A93A0" }} title={it.navDate ? "NAV จาก ก.ล.ต." : "ราคาที่กรอกเอง"}>
+                            {it.navDate ? `NAV ${it.navDate.slice(8, 10)}/${it.navDate.slice(5, 7)}` : `กรอก ${it.priceDate.slice(8, 10)}/${it.priceDate.slice(5, 7)}`}
+                          </div>
                         )}
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: itemGain >= 0 ? "#4FA37B" : "#C1554A" }}>
