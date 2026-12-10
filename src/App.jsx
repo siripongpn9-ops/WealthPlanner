@@ -345,6 +345,16 @@ function toAdYear(v) {
   return y;
 }
 
+// Debt left to heirs: balance minus MRTA cover. MRTA "มี" without an amount counts as fully covered (old behaviour).
+function uncoveredDebtOf(l) {
+  if (l.status === "Closed" || l.status === "Paid") return 0;
+  const bal = Number(l.currentBalance || 0);
+  if (l.mrtaInsurance !== "มี") return bal;
+  const cover = Number(l.mrtaCoverage);
+  if (!l.mrtaCoverage || !Number.isFinite(cover)) return 0;
+  return Math.max(0, bal - cover);
+}
+
 // Custom bills from ปฏิทินจ่ายเงินรายเดือน: startYear/endYear limit the years they apply to.
 // Bills saved before these fields existed apply to every year.
 function billDueInYear(b, year) {
@@ -1793,12 +1803,24 @@ function WealthVitalityDashboard({ cloud = null }) {
   const cfCashOut = useMemo(() => cfTxAll.filter((t) => t.type !== "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0), [cfTxAll]);
   const cfNet = cfCashIn - cfCashOut;
 
+  // Current month without a manual opening balance: the cash accounts already show today's real balance,
+  // so month-end = balance now + real transactions dated after today − scheduled items not yet ticked paid.
+  // Opening is then back-solved (= closing − net) so the card still adds up.
+  const cfUseLiveBalance = cashflowMonth === currentMonthKey && data.cashflowSettings.openingCashOverrides[cashflowMonth] === undefined;
+  const cfLiveClosing = useMemo(() => {
+    if (!cfUseLiveBalance) return null;
+    const today = todayStr();
+    const futureNet = cfTx
+      .filter((t) => String(t.date) > today)
+      .reduce((s, t) => s + (t.type === "รายรับ" ? 1 : -1) * Number(t.amount || 0), 0);
+    return cashTotal + futureNet;
+  }, [cfUseLiveBalance, cfTx, cashTotal]);
   const cfOpeningCash = useMemo(() => {
     const override = data.cashflowSettings.openingCashOverrides[cashflowMonth];
     if (override !== undefined) return Number(override);
-    if (cashflowMonth === currentMonthKey) return cashTotal;
+    if (cfLiveClosing !== null) return cfLiveClosing - cfNet;
     return 0;
-  }, [data.cashflowSettings.openingCashOverrides, cashflowMonth, currentMonthKey, cashTotal]);
+  }, [data.cashflowSettings.openingCashOverrides, cashflowMonth, cfLiveClosing, cfNet]);
 
   const cfClosingCash = cfOpeningCash + cfNet;
 
@@ -1811,7 +1833,9 @@ function WealthVitalityDashboard({ cloud = null }) {
     return items.reduce((s, i) => (data.billStatus[billStatusKey(i.key, cfMonthAbbrev)] ? s : s + i.amount), 0);
   }, [monthlyBillsByMonth, data.billStatus, cfMonthAbbrev, cfYearMatchesThisYear]);
 
-  const cfForecastClosing = cfClosingCash - cfUnpaidBillsRemaining;
+  // Live-balance mode: scheduled items not yet ticked paid have not left the account yet, so subtract them.
+  // Otherwise closing = opening + net already includes every item, so nothing more to subtract.
+  const cfForecastClosing = cfUseLiveBalance ? (cfLiveClosing ?? 0) - cfUnpaidBillsRemaining : cfClosingCash;
 
   const cfBreakdownIn = useMemo(() => {
     const byCat = {};
@@ -5082,9 +5106,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
   const currentMonthAbbr = new Date().toLocaleDateString("en-US", { month: "short" });
 
   // ---- Insurance adequacy (needs-based) analysis ----
-  const uncoveredDebt = liabilities
-    .filter((l) => l.status !== "Closed" && l.status !== "Paid" && l.mrtaInsurance !== "มี")
-    .reduce((s, l) => s + Number(l.currentBalance || 0), 0);
+  const uncoveredDebt = liabilities.reduce((s, l) => s + uncoveredDebtOf(l), 0);
   const youngestChildAge = familyMembers
     .filter((m) => m.relationship === "ลูก")
     .map((m) => calcAgeFromBirthDate(m.birthDate, m.birthDateCalendar, m.birthYear))
@@ -5435,9 +5457,7 @@ function EstateTab({ data, netWorth, cashTotal, liquidAssetsValue, businessEquit
   const will = data.estateWill || {};
   const illiquidTotal = businessEquityValue + realEstateValue;
   const liquidTotal = liquidAssetsValue ?? netWorth - illiquidTotal;
-  const uncoveredDebt = data.liabilities
-    .filter((l) => l.status !== "Closed" && l.status !== "Paid" && l.mrtaInsurance !== "มี")
-    .reduce((s, l) => s + Number(l.currentBalance || 0), 0);
+  const uncoveredDebt = data.liabilities.reduce((s, l) => s + uncoveredDebtOf(l), 0);
 
   const checklist = [
     { key: "will", label: "ทำพินัยกรรมแล้ว", done: will.exists === "มี" },
@@ -6452,6 +6472,15 @@ function DebtTab({
                         <option value="ไม่แน่ใจ">ไม่แน่ใจ</option>
                       </select>
                     </div>
+                    {l.mrtaInsurance === "มี" && (
+                      <div>
+                        <div style={{ color: "#8A93A0" }}>วงเงิน MRTA</div>
+                        <EditableText allowClear placeholder="ว่าง = คุ้มครองเต็มยอด" value={l.mrtaCoverage ? Number(l.mrtaCoverage).toLocaleString() : "เต็มยอด"} onSave={(v) => updateItem("liabilities", l.id, { mrtaCoverage: String(v || "").replace(/[^0-9.]/g, "") })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
+                        {Number(l.mrtaCoverage) > 0 && Number(l.mrtaCoverage) < Number(l.currentBalance || 0) && (
+                          <div style={{ color: "#E8A33D", fontSize: "10px" }}>ไม่คุ้มครอง {Math.round(Number(l.currentBalance) - Number(l.mrtaCoverage)).toLocaleString()}</div>
+                        )}
+                      </div>
+                    )}
                     <div>
                       <div style={{ color: "#8A93A0" }}>สิ้นสุด (ระบุปี)</div>
                       <EditableText allowClear placeholder="เช่น 2056 หรือ 2599" value={l.endYear || "-"} onSave={(v) => updateItem("liabilities", l.id, { endYear: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
