@@ -236,10 +236,12 @@ function estimateStandalonepayoff(liability) {
 
 const MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-// Insurance policy status. "ปิดวงเงินสำเร็จ" = paid-up: no more premiums, but the policy is still in force
+// Insurance policy status.
+// "ชำระเบี้ยครบกำหนด" = paid every premium on schedule; "ปิดวงเงินสำเร็จ" = made paid-up early (stopped paying,
+// cover continues to the end of the contract). Both: no more premiums, policy still in force
 // (cash value + coverage still count). "Pending"/"หมดอายุ" = not in force.
-const POLICY_STATUS_OPTIONS = ["Active", "ปิดวงเงินสำเร็จ", "Pending", "หมดอายุ"];
-const policyInForce = (p) => p.status === "Active" || p.status === "ปิดวงเงินสำเร็จ";
+const POLICY_STATUS_OPTIONS = ["Active", "ชำระเบี้ยครบกำหนด", "ปิดวงเงินสำเร็จ", "Pending", "หมดอายุ"];
+const policyInForce = (p) => p.status === "Active" || p.status === "ชำระเบี้ยครบกำหนด" || p.status === "ปิดวงเงินสำเร็จ";
 const policyPaysPremium = (p) => p.status === "Active" && Number(p.premium || 0) > 0;
 const POLICY_PAYMENT_OPTIONS = [...MONTH_ORDER, "Monthly", "-"];
 
@@ -1971,8 +1973,9 @@ function WealthVitalityDashboard({ cloud = null }) {
     const netAnnualBalance = totalIncome - totalFixedExpenses - totalVariableExpenses - totalSavingsInvestment;
     const savingRate = totalIncome ? (totalSavingsInvestment / totalIncome) * 100 : 0;
     const totalDebtPayments = allYearItems.filter((t) => t.flowCategory === "ชำระหนี้").reduce((s, t) => s + Number(t.amount || 0), 0);
+    const totalTax = allYearItems.filter((t) => t.flowCategory === "ภาษี").reduce((s, t) => s + Number(t.amount || 0), 0);
 
-    return { year, totalIncome, totalSavingsInvestment, totalFixedExpenses, totalVariableExpenses, totalDebtPayments, netAnnualBalance, savingRate };
+    return { year, totalIncome, totalSavingsInvestment, totalFixedExpenses, totalVariableExpenses, totalDebtPayments, totalTax, netAnnualBalance, savingRate };
   }, [data.transactions, data.cashflowSettings, data.insurancePolicies, data.liabilities, data.domesticFunds, data.offshoreStocks, data.customBills]);
 
   // Emergency Fund (months) — Emergency-Fund-flagged cash ÷ average monthly FIXED expenses so far this year
@@ -2713,6 +2716,26 @@ function OverviewTab({ alerts = [], netWorthGrowthBase, setField, onClearNetWort
     : basePoint && String(basePoint.date) <= sixMonthsAgo ? "ช่วง 6 เดือนที่ผ่านมา" : basePoint ? `ตั้งแต่ ${monthLabel(basePoint.date)}` : "";
   const baseOptions = [...new Set(nwTrend.map((h) => String(h.date || "").slice(0, 7)).filter(Boolean))];
 
+  // Chart range: preset windows or a custom from–to month. Only changes what the chart shows.
+  const [nwRange, setNwRange] = useState("ALL");
+  const [nwFrom, setNwFrom] = useState("");
+  const [nwTo, setNwTo] = useState("");
+  const [showNwPoints, setShowNwPoints] = useState(false);
+  const rangeStart = (() => {
+    const months = { "6M": 6, "1Y": 12, "3Y": 36, "5Y": 60 }[nwRange];
+    if (!months) return null;
+    const d = new Date();
+    d.setMonth(d.getMonth() - months);
+    return d.toISOString().slice(0, 7);
+  })();
+  const chartTrend = nwTrend.filter((h) => {
+    const m = String(h.date || "").slice(0, 7);
+    if (nwRange === "CUSTOM") return (!nwFrom || m >= nwFrom) && (!nwTo || m <= nwTo);
+    return !rangeStart || m >= rangeStart;
+  });
+  const goal = Number(data.portfolioSettings?.netWorthGoal || 0);
+  const goalPct = goal ? Math.max(Math.min((netWorth / goal) * 100, 100), 0) : 0;
+
   return (
     <div className="flex flex-col gap-6">
       {/* hero */}
@@ -2729,6 +2752,21 @@ function OverviewTab({ alerts = [], netWorthGrowthBase, setField, onClearNetWort
           <div style={{ fontSize: "10.5px", color: "#8A93A0", marginTop: 6 }}>
             = สินทรัพย์รวม {fmtCompact(totalAssets)} − หนี้สินรวม {fmtCompact(totalLiabilities)}
           </div>
+          {setField && (
+            <div className="mt-3" style={{ maxWidth: 360 }}>
+              <div className="flex items-center gap-1.5 flex-wrap" style={{ fontSize: "11.5px", color: "#8A93A0" }}>
+                เป้าหมาย Net Worth
+                <span style={{ fontFamily: "JetBrains Mono", color: "#EAE7E0" }}>
+                  <EditableNumber value={goal} onSave={(v) => setField("portfolioSettings", { ...data.portfolioSettings, netWorthGoal: Number(v) || 0 })} />
+                </span>
+                บาท · <span style={{ color: "#C9A227", fontFamily: "JetBrains Mono" }}>{goalPct.toFixed(1)}%</span>
+                <span style={{ fontSize: "10px" }}>(แตะตัวเลขเพื่อแก้)</span>
+              </div>
+              <div style={{ height: 6, borderRadius: 3, background: "#101820", overflow: "hidden", marginTop: 4 }}>
+                <div style={{ height: "100%", width: `${goalPct}%`, background: "#C9A227", borderRadius: 3 }} />
+              </div>
+            </div>
+          )}
         </div>
         <div className="flex flex-col items-end gap-1">
           <VitalityPulse trend={trendValues} />
@@ -2799,8 +2837,56 @@ function OverviewTab({ alerts = [], netWorthGrowthBase, setField, onClearNetWort
             )}
           </div>
         </div>
+        <div className="flex items-center gap-1.5 flex-wrap mb-3" style={{ fontSize: "11px" }}>
+          {[["6M", "6 เดือน"], ["1Y", "1 ปี"], ["3Y", "3 ปี"], ["5Y", "5 ปี"], ["ALL", "ทั้งหมด"], ["CUSTOM", "กำหนดเอง"]].map(([k, label]) => (
+            <button
+              key={k}
+              onClick={() => setNwRange(k)}
+              className="px-2.5 py-1 rounded-full"
+              style={{ background: nwRange === k ? "#C9A22733" : "#101820", color: nwRange === k ? "#C9A227" : "#8A93A0", border: "1px solid #2A3949" }}
+            >
+              {label}
+            </button>
+          ))}
+          {nwRange === "CUSTOM" && (
+            <span className="flex items-center gap-1" style={{ color: "#8A93A0" }}>
+              จาก
+              <select value={nwFrom} onChange={(e) => setNwFrom(e.target.value)} className="outline-none rounded px-1" style={{ background: "#101820", border: "1px solid #2A3949", color: "#EAE7E0" }}>
+                <option value="">แรกสุด</option>
+                {baseOptions.map((m) => <option key={m} value={m}>{monthLabel(`${m}-01`)}</option>)}
+              </select>
+              ถึง
+              <select value={nwTo} onChange={(e) => setNwTo(e.target.value)} className="outline-none rounded px-1" style={{ background: "#101820", border: "1px solid #2A3949", color: "#EAE7E0" }}>
+                <option value="">ล่าสุด</option>
+                {baseOptions.map((m) => <option key={m} value={m}>{monthLabel(`${m}-01`)}</option>)}
+              </select>
+            </span>
+          )}
+          {setField && (
+            <button onClick={() => setShowNwPoints((v) => !v)} style={{ color: "#8A93A0", background: "none", border: "none", cursor: "pointer", textDecoration: "underline", marginLeft: "auto" }}>
+              {showNwPoints ? "ซ่อนจุดข้อมูล" : "จัดการจุดข้อมูล"}
+            </button>
+          )}
+        </div>
+        {showNwPoints && setField && (
+          <div className="mb-3 p-2 rounded-lg flex flex-wrap gap-1.5" style={{ background: "#101820", border: "1px solid #1E2A38", fontSize: "11px" }}>
+            {(data.netWorthHistory || []).map((h, i) => (
+              <span key={`${h.date}-${i}`} className="flex items-center gap-1 px-2 py-0.5 rounded-full" style={{ background: "#1E2A38", color: "#EAE7E0", fontFamily: "JetBrains Mono" }}>
+                {monthLabel(h.date)} {fmtCompact(h.value)}
+                <button
+                  title="ลบจุดนี้"
+                  onClick={() => setField("netWorthHistory", (data.netWorthHistory || []).filter((_, j) => j !== i))}
+                  style={{ color: "#C1554A", background: "none", border: "none", cursor: "pointer" }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <span style={{ color: "#8A93A0", width: "100%" }}>จุดของเดือนนี้แสดงค่าสดเสมอ และจะบันทึกใหม่อัตโนมัติ</span>
+          </div>
+        )}
         <ResponsiveContainer width="100%" height={210}>
-          <AreaChart data={nwTrend}>
+          <AreaChart data={chartTrend}>
             <defs>
               <linearGradient id="nwGrad" x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor="#C9A227" stopOpacity={0.35} />
@@ -5101,7 +5187,6 @@ function EditableNumber({ value, onSave, plain = false }) {
 }
 
 function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePolicyCount, policiesByOwner, premiumCalendar, setModal, removeItem, updateItem, liabilities, familyMembers, cashTotal, investmentNetWorth, liquidAssetsValue, annualSummary, insuranceNeedsYearsOverride, setField }) {
-  const totalLifeCoverage = coverageTargets.find((c) => c.label.includes("ชีวิต"))?.current || 0;
   const maxCalendar = Math.max(...premiumCalendar.map((m) => m.total), 1);
   const currentMonthAbbr = new Date().toLocaleDateString("en-US", { month: "short" });
 
@@ -5116,7 +5201,8 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
   const yearsNeeded = insuranceNeedsYearsOverride ?? autoYears;
   // Debts are counted on their own (uncovered balance above; MRTA pays the rest), so their
   // installments are taken out of the yearly family expense to avoid counting them twice.
-  const annualFamilyExpense = Math.max(annualSummary.totalFixedExpenses + annualSummary.totalVariableExpenses - (annualSummary.totalDebtPayments || 0), 0);
+  // Income tax on the clinic's income stops with the income, so it is not a need either.
+  const annualFamilyExpense = Math.max(annualSummary.totalFixedExpenses + annualSummary.totalVariableExpenses - (annualSummary.totalDebtPayments || 0) - (annualSummary.totalTax || 0), 0);
   const incomeReplacementNeed = annualFamilyExpense * yearsNeeded;
   // Liquid = cash + funds + stocks + metals. The home, land and the clinic are not counted.
   const liquidAssets = liquidAssetsValue ?? cashTotal;
@@ -5124,11 +5210,18 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
   const primary = familyMembers.find((m) => m.relationship === "Primary Member") || familyMembers.find((m) => m.familyRole === "admin");
   const primaryNames = primary ? [primary.nickname, primary.fullNameTh, primary.fullNameEn].filter(Boolean).map((x) => String(x).trim().toLowerCase()) : [];
   const isPrimaryPolicy = (p) => !primaryNames.length || ownerNameParts(p.owner).some((part) => primaryNames.includes(part));
-  const existingLifeCoverage = policies
-    .filter((p) => policyInForce(p) && isPrimaryPolicy(p) && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย"))
-    .reduce((s, p) => s + Number(p.sumAssured || 0), 0);
+  const lifePolicies = policies.filter((p) => policyInForce(p) && isPrimaryPolicy(p) && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย") && Number(p.sumAssured || 0) > 0);
+  const existingLifeCoverage = lifePolicies.reduce((s, p) => s + Number(p.sumAssured || 0), 0);
   const totalNeed = uncoveredDebt + incomeReplacementNeed - liquidAssets;
   const gap = totalNeed - existingLifeCoverage;
+  const debtRows = liabilities.map((l) => ({ l, u: uncoveredDebtOf(l) })).filter((x) => x.u > 0);
+  // "Life cover" target row follows the analysis above unless the user switched it to manual.
+  const isLifeTarget = (c) => String(c.label || "").includes("ชีวิต") && c.unit === "บาท";
+  const coverageRows = coverageTargets.map((c) =>
+    isLifeTarget(c) && c.autoSync !== false ? { ...c, current: existingLifeCoverage, target: Math.max(Math.round(totalNeed), 0), isAuto: true } : { ...c, isAuto: false, canAuto: isLifeTarget(c) }
+  );
+  const totalLifeCoverage = existingLifeCoverage;
+  const [showFormula, setShowFormula] = useState(false);
 
   return (
     <div className="flex flex-col gap-8">
@@ -5189,6 +5282,29 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
           </div>
         </div>
         <div style={{ fontSize: "10px", color: "#8A93A0" }}>
+          <button onClick={() => setShowFormula((v) => !v)} style={{ color: "#C9A227", background: "none", border: "none", cursor: "pointer", fontSize: "11.5px", textDecoration: "underline", marginBottom: 8 }}>
+            {showFormula ? "ซ่อนวิธีคำนวณ" : "ดูวิธีคำนวณทีละขั้น"}
+          </button>
+          {showFormula && (
+            <div className="p-3 rounded-xl mb-3" style={{ background: "#101820", border: "1px solid #1E2A38", fontFamily: "JetBrains Mono", fontSize: "11.5px", color: "#EAE7E0", lineHeight: 1.9 }}>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter" }}>① ค่าใช้จ่ายครอบครัวต่อปี (จาก Annual Summary ปี {annualSummary.year + 543})</div>
+              <div>  รายจ่ายคงที่ {fmtTHB(annualSummary.totalFixedExpenses)} + รายจ่ายผันแปร {fmtTHB(annualSummary.totalVariableExpenses)}</div>
+              <div>  − ค่าผ่อนหนี้ {fmtTHB(annualSummary.totalDebtPayments || 0)} (นับในข้อ ③ แทน){annualSummary.totalTax ? ` − ภาษีที่กันไว้ ${fmtTHB(annualSummary.totalTax)} (หยุดพร้อมรายได้)` : ""}</div>
+              <div>  = <b>{fmtTHB(annualFamilyExpense)}</b> /ปี <span style={{ color: "#8A93A0", fontFamily: "Inter" }}>(ไม่รวมเงินลงทุน/DCA)</span></div>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter", marginTop: 6 }}>② เงินที่ครอบครัวต้องใช้ตลอดช่วงคุ้มครอง</div>
+              <div>  {fmtTHB(annualFamilyExpense)} × {yearsNeeded} ปี = <b>{fmtTHB(incomeReplacementNeed)}</b> <span style={{ color: "#8A93A0", fontFamily: "Inter" }}>(ไม่คิดเงินเฟ้อ/ผลตอบแทน)</span></div>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter", marginTop: 6 }}>③ หนี้ที่จะตกถึงครอบครัว (ยอดคงเหลือ − วงเงิน MRTA)</div>
+              {debtRows.length ? debtRows.map(({ l, u }) => <div key={l.id}>  {l.name}: {fmtTHB(u)}</div>) : <div>  ไม่มี</div>}
+              <div>  รวม = <b>{fmtTHB(uncoveredDebt)}</b></div>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter", marginTop: 6 }}>④ หักสินทรัพย์ที่เปลี่ยนเป็นเงินได้เร็ว (เงินสด + กองทุน + หุ้น + ทองคำ)</div>
+              <div>  − <b>{fmtTHB(liquidAssets)}</b></div>
+              <div style={{ marginTop: 6 }}>ทุนประกันชีวิตที่ควรมี = ② + ③ − ④ = <b>{fmtTHB(Math.max(totalNeed, 0))}</b></div>
+              <div style={{ color: "#8A93A0", fontFamily: "Inter", marginTop: 6 }}>⑤ ทุนประกันชีวิตที่มีอยู่ (กรมธรรม์ที่มีผลของ {primary?.nickname || "ผู้หารายได้หลัก"} ไม่รวมสุขภาพ/โรคร้ายแรง)</div>
+              {lifePolicies.map((p) => <div key={p.id}>  {p.policyName}: {fmtTHB(p.sumAssured)}</div>)}
+              <div>  รวม = <b>{fmtTHB(existingLifeCoverage)}</b></div>
+              <div style={{ marginTop: 6, color: gap > 0 ? "#C1554A" : "#4FA37B" }}>{gap > 0 ? "ขาด" : "เกิน"} = ที่ควรมี − ที่มีอยู่ = <b>{fmtTHB(Math.abs(gap))}</b></div>
+            </div>
+          )}
           * สูตรประมาณการทั่วไป (Needs-Based / คล้าย DIME method) ไม่ใช่คำแนะนำทางการเงินที่ปรึกษาผู้เชี่ยวชาญให้ ควรใช้เป็นจุดเริ่มต้นคุยกับตัวแทนประกัน/นักวางแผนการเงินอีกที · นับเฉพาะกรมธรรม์ Active ที่ไม่ใช่ประกันสุขภาพ/โรคร้ายแรงเป็นทุนที่มีอยู่แล้ว
         </div>
       </Card>
@@ -5207,17 +5323,37 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
         </div>
         <div style={{ fontSize: "11.5px", color: "#8A93A0", marginBottom: 18 }}>แตะตัวเลขปัจจุบันหรือเป้าหมายเพื่อแก้ไขได้โดยตรง</div>
         <div className="flex flex-col gap-5">
-          {coverageTargets.map((c) => {
+          {coverageRows.map((c) => {
             const pct = c.target ? Math.min((c.current / c.target) * 100, 100) : 0;
             return (
               <div key={c.id}>
                 <div className="flex items-center justify-between mb-1.5 gap-3 flex-wrap">
                   <span style={{ fontSize: "13px", color: "#EAE7E0" }}>{c.label}</span>
                   <div className="flex items-center gap-1.5" style={{ fontFamily: "JetBrains Mono", fontSize: "12.5px", color: "#8A93A0" }}>
-                    <EditableNumber value={c.current} onSave={(v) => updateItem("coverageTargets", c.id, { current: v })} />
-                    <span>/</span>
-                    <EditableNumber value={c.target} onSave={(v) => updateItem("coverageTargets", c.id, { target: v })} />
+                    {c.isAuto ? (
+                      <>
+                        <span style={{ color: "#EAE7E0" }}>{Math.round(c.current).toLocaleString()}</span>
+                        <span>/</span>
+                        <span style={{ color: "#EAE7E0" }}>{Math.round(c.target).toLocaleString()}</span>
+                      </>
+                    ) : (
+                      <>
+                        <EditableNumber value={c.current} onSave={(v) => updateItem("coverageTargets", c.id, { current: v })} />
+                        <span>/</span>
+                        <EditableNumber value={c.target} onSave={(v) => updateItem("coverageTargets", c.id, { target: v })} />
+                      </>
+                    )}
                     <span>{c.unit}</span>
+                    {(c.isAuto || c.canAuto) && (
+                      <button
+                        onClick={() => updateItem("coverageTargets", c.id, c.isAuto ? { autoSync: false, current: c.current, target: c.target } : { autoSync: true })}
+                        className="px-1.5 rounded"
+                        title={c.isAuto ? "ตอนนี้ดึงอัตโนมัติจากกรมธรรม์และการวิเคราะห์ด้านบน — แตะเพื่อตั้งเอง" : "แตะเพื่อดึงอัตโนมัติจากการวิเคราะห์ด้านบน"}
+                        style={{ background: c.isAuto ? "#4FA37B22" : "#1E2A38", color: c.isAuto ? "#4FA37B" : "#8A93A0", fontSize: "10px", fontFamily: "Inter" }}
+                      >
+                        {c.isAuto ? "อัตโนมัติ" : "ตั้งเอง"}
+                      </button>
+                    )}
                     <span style={{ color: pct >= 100 ? "#4FA37B" : "#C9A227", marginLeft: 4 }}>{pct.toFixed(0)}%</span>
                     <button onClick={() => removeItem("coverageTargets", c.id)} style={{ color: "#8A93A0", marginLeft: 4 }}><Trash2 size={12} /></button>
                   </div>
@@ -5356,7 +5492,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
                             value={p.status || "Active"}
                             onChange={(e) => updateItem("insurancePolicies", p.id, { status: e.target.value })}
                             className="px-2 py-0.5 rounded-full text-xs outline-none"
-                            title="ปิดวงเงินสำเร็จ = ส่งเบี้ยครบแล้ว กรมธรรม์ยังมีผล (ยังนับมูลค่าเวนคืนและทุนประกัน แต่ไม่นับเบี้ย)"
+                            title="ชำระเบี้ยครบกำหนด = ส่งเบี้ยครบตามสัญญาแล้ว · ปิดวงเงินสำเร็จ = หยุดส่งเบี้ยก่อนกำหนดแต่ยังคุ้มครองถึงครบสัญญา — ทั้งสองแบบยังนับทุนประกันและมูลค่าเวนคืน แต่ไม่นับเบี้ย"
                             style={{
                               background: policyInForce(p) ? "#4FA37B22" : "#8A93A022",
                               color: policyInForce(p) ? "#4FA37B" : "#8A93A0",
