@@ -63,6 +63,18 @@ const DEBT_SIM_MAX_MONTHS = 600; // 50 years — a hard cap for the simulation l
  * Supports per-debt interestType: "reducing" (ลดต้นลดดอก — interest on remaining balance,
  * the standard method) or "flat" (คงที่ — interest fixed on the original principal every month).
  */
+// A flat (คงที่) rate charges interest on the original amount for the whole term, so it costs about
+// rate × 2n/(n+1) as a reducing-balance (ลดต้นลดดอก) rate. n = contract months (start → maturity, or termMonths).
+function effectiveAPR(l) {
+  const apr = parseAPR(l.interestRate);
+  if (l.interestType !== "flat") return apr;
+  const start = dateToMonthIndex(l.startDate);
+  const end = dateToMonthIndex(l.maturityDate);
+  let n = start !== null && end !== null && end > start ? end - start : Number(l.termMonths) || 0;
+  if (!n) n = 60;
+  return (apr * 2 * n) / (n + 1);
+}
+
 function simulateDebtPayoff(liabilities, extraPayment, strategy) {
   const debts = liabilities
     .filter((l) => l.status !== "Closed" && l.status !== "Paid" && Number(l.currentBalance) > 0)
@@ -72,6 +84,7 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
       balance: Number(l.currentBalance) || 0,
       originalAmount: Number(l.originalAmount || l.currentBalance) || 0,
       apr: parseAPR(l.interestRate),
+      effApr: effectiveAPR(l),
       minPayment: Number(l.monthlyPayment) || 0,
       interestType: l.interestType === "flat" ? "flat" : "reducing",
     }));
@@ -80,7 +93,8 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
     return { months: 0, totalInterest: 0, schedule: [{ month: 0, balance: 0 }], payoffMonth: {}, feasible: true, order: [], capped: false };
   }
 
-  const sortFn = strategy === "avalanche" ? (a, b) => b.apr - a.apr : (a, b) => a.balance - b.balance;
+  // Avalanche ranks by the true yearly cost: a flat rate is converted to its reducing-balance equivalent first.
+  const sortFn = strategy === "avalanche" ? (a, b) => b.effApr - a.effApr : (a, b) => a.balance - b.balance;
   const order = [...debts].sort(sortFn).map((d) => d.id);
 
   const totalBudget = debts.reduce((s, d) => s + d.minPayment, 0) + Number(extraPayment || 0);
@@ -404,6 +418,14 @@ function buildMonthlyBills(data, year) {
     });
   });
 
+  // Income tax set aside every month (กำไรคลินิกเป็นเงินก่อนภาษี) — set in the กระแสเงินสด tab.
+  const taxReserve = Number(data.cashflowSettings?.taxReservePerMonth || 0);
+  if (taxReserve > 0) {
+    MONTH_ORDER.forEach((m) => {
+      byMonth[m].push({ key: "tax-reserve", name: "ภาษีเงินได้ (กันไว้)", category: "ภาษี", amount: taxReserve, source: "tax" });
+    });
+  }
+
   // Expense/savings transactions logged in the กระแสเงินสด tab for this year (recurring and one-off),
   // plus recurring series projected into a year that has no rows yet.
   const txs = [
@@ -657,6 +679,7 @@ const seedData = () => ({
   offshoreBrokerCash: {},
   // Override for "years of protection needed" in the insurance adequacy calc — null means auto-estimate from youngest child's age
   insuranceNeedsYearsOverride: null,
+  netWorthGrowthBase: null, // "YYYY-MM": count Net Worth growth from this month (after a big data entry)
   insurancePolicies: [],
   coverageTargets: [
     { id: uid(), label: "ความคุ้มครองชีวิต (เสียชีวิต)", current: 0, target: 0, unit: "บาท" },
@@ -740,6 +763,7 @@ export function normalizeData(parsed) {
     fxRemittances: parsed.fxRemittances ?? defaults.fxRemittances,
     offshoreBrokerCash: parsed.offshoreBrokerCash ?? defaults.offshoreBrokerCash,
     insuranceNeedsYearsOverride: parsed.insuranceNeedsYearsOverride ?? defaults.insuranceNeedsYearsOverride,
+    netWorthGrowthBase: parsed.netWorthGrowthBase ?? defaults.netWorthGrowthBase,
     cashflowPlan: parsed.cashflowPlan ?? defaults.cashflowPlan,
     cashflowSettings: parsed.cashflowSettings ?? defaults.cashflowSettings,
   };
@@ -839,7 +863,9 @@ const ASSET_CATEGORY_EMOJI = {
   สินทรัพย์อื่นๆ: "◆",
   ยานพาหนะ: "🚗",
   คริปโต: "🪙",
+  "เงินให้กู้ยืม/ลูกหนี้": "🤝",
 };
+const OTHER_ASSET_CATEGORIES = ["เงินสด", "เงินให้กู้ยืม/ลูกหนี้", "การลงทุน", "ธุรกิจ", "อสังหาริมทรัพย์", "ยานพาหนะ", "คริปโต", "อื่นๆ"];
 
 // Donut chart with a big center number + a legend list of (icon, label, amount, %) — used for Asset Allocation / Net Position
 function DonutLegendCard({ title, hint, centerValue, centerLabel, items }) {
@@ -1340,6 +1366,9 @@ function WealthVitalityDashboard({ cloud = null }) {
   const businessEquityCost = useMemo(() => data.businessEquity.reduce((s, b) => s + Number(b.avgCost || 0), 0), [data.businessEquity]);
 
   const investmentNetWorth = cashTotal + domesticFundsValue + offshoreValueTHB + realEstateValue + preciousMetalsValue + businessEquityValue;
+  // Assets that can be turned into cash within weeks: cash, funds, listed stocks, metals.
+  // Home, land and private businesses are left out (insurance-needs and estate cards use this).
+  const liquidAssetsValue = cashTotal + domesticFundsValue + offshoreValueTHB + preciousMetalsValue;
   const investmentCostBasis = cashTotal + domesticFundsCost + offshoreCostTHB + realEstateCost + preciousMetalsCost + businessEquityCost;
   const investmentTotalPL = investmentNetWorth - investmentCostBasis;
   const investmentTotalPLPct = investmentCostBasis ? (investmentTotalPL / investmentCostBasis) * 100 : 0;
@@ -1373,7 +1402,9 @@ function WealthVitalityDashboard({ cloud = null }) {
       otherByCategory[key] = (otherByCategory[key] || 0) + Number(a.value || 0);
     });
     Object.entries(otherByCategory).forEach(([name, value]) => {
-      if (value > 0) list.push({ name, value });
+      // keep a name already used by the portfolio (e.g. "เงินสด") apart, so the chart never shows two identical labels
+      const label = list.some((x) => x.name === name) ? `${name} (สินทรัพย์อื่น)` : name;
+      if (value > 0) list.push({ name: label, value });
     });
     return list;
   }, [investmentAllocation, insuranceCashValueTotal, data.assets]);
@@ -1463,7 +1494,11 @@ function WealthVitalityDashboard({ cloud = null }) {
 
   const nwTrend = useMemo(() => {
     const hist = [...data.netWorthHistory];
-    if (!hist.length || hist[hist.length - 1].value !== netWorth) {
+    const last = hist[hist.length - 1];
+    if (last && String(last.date || "").slice(0, 7) === todayStr().slice(0, 7)) {
+      // this month already has a saved point — show the live value in its place, not a second "same month" point
+      hist[hist.length - 1] = { ...last, value: netWorth };
+    } else if (!last || last.value !== netWorth) {
       hist.push({ date: todayStr(), value: netWorth });
     }
     return hist;
@@ -1494,7 +1529,7 @@ function WealthVitalityDashboard({ cloud = null }) {
   /* ---------- combined monthly bills (insurance + debt + custom) ---------- */
   const currentYear = new Date().getFullYear();
   // This year's bills — also used by the กระแสเงินสด tab.
-  const monthlyBillsByMonth = useMemo(() => buildMonthlyBills(data, currentYear), [data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions, currentYear]);
+  const monthlyBillsByMonth = useMemo(() => buildMonthlyBills(data, currentYear), [data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions, data.cashflowSettings, currentYear]);
 
   function billStatusKey(itemKey, month, year = currentYear) {
     return `${year}-${month}-${itemKey}`;
@@ -1521,7 +1556,7 @@ function WealthVitalityDashboard({ cloud = null }) {
   const billsMaxYear = currentYear + 10;
   const billsViewByMonth = useMemo(
     () => (billsYear === currentYear ? monthlyBillsByMonth : buildMonthlyBills(data, billsYear)),
-    [billsYear, currentYear, monthlyBillsByMonth, data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions]
+    [billsYear, currentYear, monthlyBillsByMonth, data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions, data.cashflowSettings]
   );
   const billsViewSummary = useMemo(() => summarizeBills(billsViewByMonth, billsYear), [billsViewByMonth, data.billStatus, billsYear]);
   // Totals for each year from the first recorded year to 5 years ahead.
@@ -1533,7 +1568,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       out.push({ year: y, total: sum.reduce((s, m) => s + m.total, 0), paid: sum.reduce((s, m) => s + m.paidTotal, 0) });
     }
     return out;
-  }, [billsMinYear, currentYear, monthlyBillsByMonth, data.billStatus, data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions]);
+  }, [billsMinYear, currentYear, monthlyBillsByMonth, data.billStatus, data.insurancePolicies, data.liabilities, data.customBills, data.domesticFunds, data.offshoreStocks, data.transactions, data.cashflowSettings]);
 
   const monthlyFlow = useMemo(() => {
     const byMonth = {};
@@ -1711,9 +1746,30 @@ function WealthVitalityDashboard({ cloud = null }) {
     return items;
   }, [data.customBills, data.billStatus, cfMonthAbbrev, cashflowMonth, cfYearMatchesThisYear]);
 
+  // Income tax set aside each month (กำไรคลินิกที่บันทึกเป็นเงินก่อนภาษี)
+  const cfTaxItems = useMemo(() => {
+    const amount = Number(data.cashflowSettings.taxReservePerMonth || 0);
+    if (!amount) return [];
+    const billKey = "tax-reserve";
+    const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+    return [{
+      id: `virtual-tax-${cashflowMonth}`,
+      date: `${cashflowMonth}-01`,
+      type: "รายจ่าย",
+      flowCategory: "ภาษี",
+      category: "ภาษีเงินได้ (กันไว้)",
+      amount,
+      note: "",
+      isVirtual: true,
+      source: "tax",
+      billKey,
+      paid,
+    }];
+  }, [data.cashflowSettings.taxReservePerMonth, data.billStatus, cfMonthAbbrev, cashflowMonth, cfYearMatchesThisYear]);
+
   const cfTxAll = useMemo(
-    () => [...cfTx, ...cfInsurancePremiumItems, ...cfDebtPaymentItems, ...cfDCAItems, ...cfCustomBillItems],
-    [cfTx, cfInsurancePremiumItems, cfDebtPaymentItems, cfDCAItems, cfCustomBillItems]
+    () => [...cfTx, ...cfInsurancePremiumItems, ...cfDebtPaymentItems, ...cfDCAItems, ...cfCustomBillItems, ...cfTaxItems],
+    [cfTx, cfInsurancePremiumItems, cfDebtPaymentItems, cfDCAItems, cfCustomBillItems, cfTaxItems]
   );
 
   const cfCashOut = useMemo(() => cfTxAll.filter((t) => t.type !== "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0), [cfTxAll]);
@@ -1843,6 +1899,8 @@ function WealthVitalityDashboard({ cloud = null }) {
       data.offshoreStocks.forEach((st) => {
         if (st.dcaMonth) virtualYearItems.push({ type: "เงินออม", flowCategory: "ลงทุน", amount: Number(st.dcaMonth) });
       });
+      const taxReserve = Number(data.cashflowSettings?.taxReservePerMonth || 0);
+      if (taxReserve) virtualYearItems.push({ type: "รายจ่าย", flowCategory: "ภาษี", amount: taxReserve });
       data.customBills.forEach((b) => {
         if (!b.amount) return;
         if (b.month === "Monthly" || b.month === mAbbrev) {
@@ -1869,12 +1927,61 @@ function WealthVitalityDashboard({ cloud = null }) {
       .reduce((s, t) => s + Number(t.amount || 0), 0);
     const netAnnualBalance = totalIncome - totalFixedExpenses - totalVariableExpenses - totalSavingsInvestment;
     const savingRate = totalIncome ? (totalSavingsInvestment / totalIncome) * 100 : 0;
+    const totalDebtPayments = allYearItems.filter((t) => t.flowCategory === "ชำระหนี้").reduce((s, t) => s + Number(t.amount || 0), 0);
 
-    return { year, totalIncome, totalSavingsInvestment, totalFixedExpenses, totalVariableExpenses, netAnnualBalance, savingRate };
+    return { year, totalIncome, totalSavingsInvestment, totalFixedExpenses, totalVariableExpenses, totalDebtPayments, netAnnualBalance, savingRate };
   }, [data.transactions, data.cashflowSettings, data.insurancePolicies, data.liabilities, data.domesticFunds, data.offshoreStocks, data.customBills]);
 
   // Emergency Fund (months) — Emergency-Fund-flagged cash ÷ average monthly FIXED expenses so far this year
   const avgMonthlyFixedExpense = annualSummary.totalFixedExpenses / 12;
+  /* ---------- things that need attention (shown at the top of ภาพรวม) ---------- */
+  const dashboardAlerts = useMemo(() => {
+    const out = [];
+    const buffer = Number(data.cashflowSettings?.minCashBuffer || 0);
+    if (buffer > 0 && cashTotal < buffer) {
+      out.push({ level: "warn", tab: "cashflow", text: `เงินสด ${fmtTHB(cashTotal)} ต่ำกว่าเงินสดขั้นต่ำที่ตั้งไว้ ${fmtTHB(buffer)}` });
+    }
+    const noBeneficiary = data.insurancePolicies.filter(
+      (p) => policyInForce(p) && Number(p.sumAssured || 0) > 0 && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย") && (!p.beneficiary || p.beneficiary.trim() === "-")
+    );
+    if (noBeneficiary.length) {
+      out.push({ level: "danger", tab: "estate", text: `ยังไม่ระบุผู้รับผลประโยชน์: ${noBeneficiary.map((p) => `${p.policyName} (ทุน ${fmtCompact(p.sumAssured)})`).join(", ")}` });
+    }
+    // Passport expiry written in member notes, e.g. "Passport (หมดอายุ 01 พ.ค. 2027)"
+    const TH_MONTH = { "ม.ค.": 0, "ก.พ.": 1, "มี.ค.": 2, "เม.ย.": 3, "พ.ค.": 4, "มิ.ย.": 5, "ก.ค.": 6, "ส.ค.": 7, "ก.ย.": 8, "ต.ค.": 9, "พ.ย.": 10, "ธ.ค.": 11 };
+    const now = new Date();
+    const soon = [];
+    data.familyMembers.forEach((m) => {
+      const mm = /หมดอายุ\s*(\d{1,2})\s*([ก-๙.]+)\s*(\d{4})/.exec(String(m.notes || ""));
+      if (!mm || TH_MONTH[mm[2]] === undefined) return;
+      let y = parseInt(mm[3], 10);
+      if (y > 2400) y -= 543;
+      const exp = new Date(y, TH_MONTH[mm[2]], parseInt(mm[1], 10));
+      const monthsLeft = (exp - now) / (1000 * 60 * 60 * 24 * 30.44);
+      if (monthsLeft <= 9) soon.push({ name: m.nickname || m.fullNameTh, label: `${mm[1]} ${mm[2]} ${mm[3]}`, expired: monthsLeft < 0 });
+    });
+    if (soon.length) {
+      out.push({ level: soon.some((x) => x.expired) ? "danger" : "warn", tab: "family", text: `พาสปอร์ตหมดอายุ${soon.some((x) => x.expired) ? "แล้ว/" : ""}ภายใน 9 เดือน: ${soon.map((x) => `${x.name} (${x.label})`).join(", ")}` });
+    }
+    // Loans whose end year and maturity date disagree by more than a year
+    data.liabilities.forEach((l) => {
+      if (l.status === "Closed" || l.status === "Paid") return;
+      const end = dateToMonthIndex(l.maturityDate);
+      const ey = toAdYear(l.endYear);
+      if (end !== null && ey && Math.abs(Math.floor(end / 12) - ey) > 1) {
+        out.push({ level: "info", tab: "debt", text: `${l.name}: ปีสิ้นสุด (${l.endYear}) ไม่ตรงกับวันครบกำหนด (${l.maturityDate}) — ตรวจสอบสัญญา` });
+      }
+    });
+    const sumTarget = (list) => list.reduce((s2, x) => s2 + Number(x.targetPct || 0), 0);
+    const dTarget = sumTarget(data.domesticFunds);
+    const oTarget = sumTarget(data.offshoreStocks);
+    if (data.domesticFunds.length && Math.abs(dTarget - 100) > 0.5) out.push({ level: "info", tab: "portfolio", text: `เป้าหมาย% ของกองทุนในประเทศรวม ${dTarget}% (ควรเป็น 100%)` });
+    if (data.offshoreStocks.length && Math.abs(oTarget - 100) > 0.5) out.push({ level: "info", tab: "portfolio", text: `เป้าหมาย% ของหุ้นต่างประเทศรวม ${oTarget}% (ควรเป็น 100%)` });
+    const dupSymbols = [...new Set(data.domesticFunds.map((f) => f.symbol).filter((sym, i, arr) => sym && arr.indexOf(sym) !== i))];
+    if (dupSymbols.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนในประเทศใช้สัญลักษณ์ซ้ำ: ${dupSymbols.join(", ")} — แตะสัญลักษณ์ในตารางเพื่อแก้` });
+    return out;
+  }, [cashTotal, data.cashflowSettings, data.insurancePolicies, data.familyMembers, data.liabilities, data.domesticFunds, data.offshoreStocks]);
+
   const emergencyFundMonths = useMemo(() => {
     return avgMonthlyFixedExpense ? emergencyFundCashTotal / avgMonthlyFixedExpense : null;
   }, [avgMonthlyFixedExpense, emergencyFundCashTotal]);
@@ -2244,6 +2351,9 @@ function WealthVitalityDashboard({ cloud = null }) {
       <main className="max-w-6xl mx-auto px-6 py-8">
         {tab === "overview" && (
           <OverviewTab
+            alerts={dashboardAlerts}
+            netWorthGrowthBase={data.netWorthGrowthBase}
+            setField={setField}
             netWorth={netWorth}
             totalAssets={totalAssets}
             totalLiabilities={totalLiabilities}
@@ -2329,6 +2439,7 @@ function WealthVitalityDashboard({ cloud = null }) {
             cfTimeline={cfTimeline}
             currentMonthKey={currentMonthKey}
             minCashBuffer={data.cashflowSettings.minCashBuffer}
+            taxReservePerMonth={data.cashflowSettings.taxReservePerMonth}
             setCashflowOpeningOverride={setCashflowOpeningOverride}
             updateSettings={updateSettings}
             setModal={setModal}
@@ -2398,6 +2509,7 @@ function WealthVitalityDashboard({ cloud = null }) {
             familyMembers={data.familyMembers}
             cashTotal={cashTotal}
             investmentNetWorth={investmentNetWorth}
+            liquidAssetsValue={liquidAssetsValue}
             annualSummary={annualSummary}
             insuranceNeedsYearsOverride={data.insuranceNeedsYearsOverride}
             setField={setField}
@@ -2409,6 +2521,7 @@ function WealthVitalityDashboard({ cloud = null }) {
             data={data}
             netWorth={netWorth}
             cashTotal={cashTotal}
+            liquidAssetsValue={liquidAssetsValue}
             businessEquityValue={businessEquityValue}
             realEstateValue={realEstateValue}
             familyMembers={data.familyMembers}
@@ -2509,7 +2622,7 @@ function WealthVitalityDashboard({ cloud = null }) {
 
 /* ================= OVERVIEW TAB ================= */
 
-function OverviewTab({ onClearNetWorthHistory, netWorth, totalAssets, totalLiabilities, totalMonthlyDebtPayment, weightedInterestRate, nwTrend, assetAllocation, data, setModal, removeItem, PIE_COLORS, setTab, debtToAssetRatio, debtToNetWorthRatio, debtServiceRatio, annualSummary, investmentNetWorth, emergencyFundMonths, avgMonthlyFixedExpense, updateItem }) {
+function OverviewTab({ alerts = [], netWorthGrowthBase, setField, onClearNetWorthHistory, netWorth, totalAssets, totalLiabilities, totalMonthlyDebtPayment, weightedInterestRate, nwTrend, assetAllocation, data, setModal, removeItem, PIE_COLORS, setTab, debtToAssetRatio, debtToNetWorthRatio, debtServiceRatio, annualSummary, investmentNetWorth, emergencyFundMonths, avgMonthlyFixedExpense, updateItem }) {
   const trendValues = nwTrend.map((h) => h.value);
   // Compare against the latest point that is at least ~6 months old (or the oldest point if history is shorter).
   const sixMonthsAgo = (() => {
@@ -2517,12 +2630,20 @@ function OverviewTab({ onClearNetWorthHistory, netWorth, totalAssets, totalLiabi
     d.setMonth(d.getMonth() - 6);
     return d.toISOString().slice(0, 10);
   })();
-  const basePoint = [...nwTrend].reverse().find((h) => String(h.date) <= sixMonthsAgo) || nwTrend[0];
+  let basePoint = [...nwTrend].reverse().find((h) => String(h.date) <= sixMonthsAgo) || nwTrend[0];
+  // A user-chosen start month (e.g. right after adding the home, land and clinic) wins when it is newer,
+  // so a jump from entering data is not shown as investment growth.
+  const chosenBase = netWorthGrowthBase ? nwTrend.find((h) => String(h.date || "").slice(0, 7) === netWorthGrowthBase) : null;
+  const usingChosenBase = !!chosenBase && (!basePoint || String(chosenBase.date) > String(basePoint.date));
+  if (usingChosenBase) basePoint = chosenBase;
   const growth =
     nwTrend.length > 1 && basePoint && basePoint.value
       ? ((trendValues[trendValues.length - 1] - basePoint.value) / Math.abs(basePoint.value)) * 100
       : 0;
-  const growthLabel = basePoint && String(basePoint.date) <= sixMonthsAgo ? "ช่วง 6 เดือนที่ผ่านมา" : basePoint ? `ตั้งแต่ ${monthLabel(basePoint.date)}` : "";
+  const growthLabel = usingChosenBase
+    ? `ตั้งแต่ ${monthLabel(basePoint.date)} (จุดเริ่มนับที่ตั้งไว้)`
+    : basePoint && String(basePoint.date) <= sixMonthsAgo ? "ช่วง 6 เดือนที่ผ่านมา" : basePoint ? `ตั้งแต่ ${monthLabel(basePoint.date)}` : "";
+  const baseOptions = [...new Set(nwTrend.map((h) => String(h.date || "").slice(0, 7)).filter(Boolean))];
 
   return (
     <div className="flex flex-col gap-6">
@@ -2547,6 +2668,33 @@ function OverviewTab({ onClearNetWorthHistory, netWorth, totalAssets, totalLiabi
         </div>
       </Card>
 
+      {alerts.length > 0 && (
+        <Card className="p-5">
+          <div className="flex items-center gap-2 mb-3">
+            <AlertTriangle size={16} color="#C9A227" />
+            <div style={{ fontFamily: "Fraunces", fontSize: "1.05rem" }}>เรื่องที่ควรจัดการ ({alerts.length})</div>
+          </div>
+          <div className="flex flex-col gap-2">
+            {alerts.map((a, i) => {
+              const color = a.level === "danger" ? "#C1554A" : a.level === "warn" ? "#C9A227" : "#5B84B1";
+              return (
+                <button
+                  key={i}
+                  onClick={() => setTab(a.tab)}
+                  className="flex items-start gap-2.5 p-2.5 rounded-lg text-left"
+                  style={{ background: "#101820", border: `1px solid ${color}44` }}
+                  title="แตะเพื่อไปที่แท็บที่เกี่ยวข้อง"
+                >
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: color, marginTop: 6, flexShrink: 0 }} />
+                  <span style={{ fontSize: "12.5px", color: "#EAE7E0" }}>{a.text}</span>
+                  <ChevronRight size={14} color="#8A93A0" style={{ marginLeft: "auto", marginTop: 3, flexShrink: 0 }} />
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
       <CompactStatRow
         items={[
           { label: "สินทรัพย์รวม", value: fmtCompact(totalAssets), icon: Wallet, accent: "#4FA37B" },
@@ -2560,6 +2708,22 @@ function OverviewTab({ onClearNetWorthHistory, netWorth, totalAssets, totalLiabi
           <div style={{ fontFamily: "Fraunces", fontSize: "1.05rem" }}>แนวโน้ม Net Worth</div>
           <div className="flex items-center gap-3" style={{ fontSize: "11px", color: "#8A93A0" }}>
             <span>บันทึกอัตโนมัติเดือนละ 1 จุด</span>
+            {setField && baseOptions.length > 1 && (
+              <label className="flex items-center gap-1" title="ใช้เมื่อมีการกรอกสินทรัพย์ก้อนใหญ่เพิ่ม เพื่อไม่ให้ % การเติบโตเพี้ยน">
+                เริ่มนับการเติบโตจาก
+                <select
+                  value={netWorthGrowthBase || ""}
+                  onChange={(e) => setField("netWorthGrowthBase", e.target.value || null)}
+                  className="outline-none rounded px-1"
+                  style={{ background: "#101820", border: "1px solid #2A3949", color: "#EAE7E0", fontSize: "11px" }}
+                >
+                  <option value="">อัตโนมัติ (6 เดือน)</option>
+                  {baseOptions.map((m) => (
+                    <option key={m} value={m}>{monthLabel(`${m}-01`)}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             {onClearNetWorthHistory && (
               <button onClick={onClearNetWorthHistory} style={{ color: "#C1554A", background: "none", border: "none", cursor: "pointer", fontSize: "11px", textDecoration: "underline" }}>
                 ล้างประวัติ
@@ -2670,7 +2834,19 @@ function OverviewTab({ onClearNetWorthHistory, netWorth, totalAssets, totalLiabi
                 </span>
               )}
             </td>
-            <td style={{ color: "#8A93A0" }}>{a.category}</td>
+            <td style={{ color: "#8A93A0" }}>
+              <select
+                value={a.category || "อื่นๆ"}
+                onChange={(e) => updateItem("assets", a.id, { category: e.target.value })}
+                className="outline-none"
+                style={{ background: "transparent", color: "#8A93A0", border: "none", fontSize: "12.5px" }}
+                title="แตะเพื่อเปลี่ยนหมวดหมู่"
+              >
+                {[...new Set([...OTHER_ASSET_CATEGORIES, a.category || "อื่นๆ"])].map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </td>
             <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>{fmtTHB(a.value)}</td>
           </>
         )}
@@ -2822,7 +2998,7 @@ function NetWorthHistoryCard({ snapshots, setModal, removeItem, updateItem }) {
                 {withDerived.map((r) => (
                   <tr key={r.id}>
                     <td style={{ fontFamily: "JetBrains Mono" }}>
-                      <EditableNumber value={r.year} onSave={(v) => updateItem("netWorthSnapshots", r.id, { year: v })} />
+                      <EditableNumber plain value={r.year} onSave={(v) => updateItem("netWorthSnapshots", r.id, { year: v })} />
                     </td>
                     <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                       <EditableNumber value={r.totalAssets} onSave={(v) => updateItem("netWorthSnapshots", r.id, { totalAssets: v })} />
@@ -3644,8 +3820,19 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                   const itemGainPct = cost ? (itemGain / cost) * 100 : 0;
                   return (
                     <tr key={it.id}>
-                      <td>{it.name}</td>
-                      <td style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}>{it.symbol}</td>
+                      <td>
+                        <EditableText value={it.name || "-"} onSave={(v) => updateItem(removeKey, it.id, { name: v })} style={{ fontSize: "13px" }} />
+                      </td>
+                      <td style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}>
+                        <EditableText
+                          value={it.symbol || "-"}
+                          onSave={(v) => updateItem(removeKey, it.id, { symbol: v.toUpperCase() })}
+                          style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}
+                        />
+                        {visibleItems.some((o) => o.id !== it.id && o.symbol && o.symbol === it.symbol) && (
+                          <span title="สัญลักษณ์ซ้ำกับอีกแถว — ราคาที่ดึงอัตโนมัติจะใช้ราคาเดียวกัน" style={{ color: "#C9A227", marginLeft: 4 }}>⚠</span>
+                        )}
+                      </td>
                       <td style={{ fontSize: "12px" }}>
                         <EditableText value={it.broker || "-"} onSave={(v) => updateItem(removeKey, it.id, { broker: v })} style={{ fontSize: "12px" }} listId="broker-suggestions-list" />
                       </td>
@@ -4030,7 +4217,7 @@ function CashflowTab({
   cashflowMonth, setCashflowMonth, cashflowMemberFilter, setCashflowMemberFilter, familyMembers,
   cfCashIn, cfCashOut, cfNet, cfOpeningCash, cfClosingCash, cfForecastClosing, cfUnpaidBillsRemaining,
   cfYearMatchesThisYear, cfBreakdownIn, cfBreakdownOut, cfPlanVsActual, cfTimeline, currentMonthKey,
-  minCashBuffer, setCashflowOpeningOverride, updateSettings, setModal, removeItem, toggleBillPaid, cfMonthAbbrev,
+  minCashBuffer, taxReservePerMonth, setCashflowOpeningOverride, updateSettings, setModal, removeItem, toggleBillPaid, cfMonthAbbrev,
   cfYearlyFlow, updateItem, categoryExpenseType, renewableSeries = [], renewTargetYear, onRenewRecurring,
 }) {
   const isCurrentMonth = cashflowMonth === currentMonthKey;
@@ -4240,6 +4427,7 @@ function CashflowTab({
                           {t.source === "insurance" && "🛡️ จากแท็บประกัน"}
                           {t.source === "dca" && "📈 จากพอร์ตลงทุน (DCA)"}
                           {t.source === "custombill" && "📅 จากปฏิทินจ่ายเงินรายเดือน"}
+                          {t.source === "tax" && "🏛️ ภาษีที่ตั้งกันไว้"}
                         </span>
                       )}
                       {t.frequency && t.frequency !== "once" && (
@@ -4326,6 +4514,15 @@ function CashflowTab({
           </div>
           <div className="flex items-center gap-1.5" style={{ fontFamily: "JetBrains Mono", fontSize: "12.5px", color: "#8A93A0" }}>
             Buffer: <EditableNumber value={minCashBuffer} onSave={(v) => updateSettings("cashflowSettings", { minCashBuffer: v })} /> บาท
+          </div>
+        </div>
+        <div className="flex items-center justify-between p-3 rounded-lg mt-2" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
+          <div>
+            <div style={{ fontSize: "12.5px" }}>🏛️ ภาษีเงินได้ที่ตั้งกันไว้ต่อเดือน</div>
+            <div style={{ fontSize: "10px", color: "#8A93A0" }}>ใช้เมื่อรายรับที่บันทึกเป็นเงินก่อนภาษี — นับเป็นรายจ่ายคงที่ทุกเดือน และขึ้นในปฏิทินจ่ายเงินรายเดือน</div>
+          </div>
+          <div className="flex items-center gap-1.5" style={{ fontFamily: "JetBrains Mono", fontSize: "12.5px", color: "#8A93A0" }}>
+            <EditableNumber value={taxReservePerMonth || 0} onSave={(v) => updateSettings("cashflowSettings", { taxReservePerMonth: v })} /> บาท
           </div>
         </div>
         <div style={{ fontSize: "10px", color: "#8A93A0", marginTop: 8 }}>
@@ -4703,7 +4900,7 @@ function EditableText({ value, onSave, style, listId, allowClear = false, placeh
   );
 }
 
-function EditableNumber({ value, onSave }) {
+function EditableNumber({ value, onSave, plain = false }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
 
@@ -4749,12 +4946,12 @@ function EditableNumber({ value, onSave }) {
       style={{ borderBottom: "1px dashed #2A3949" }}
       title="แตะเพื่อแก้ไข"
     >
-      {Number(value).toLocaleString()}
+      {plain ? String(value ?? "") : Number(value).toLocaleString()}
     </span>
   );
 }
 
-function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePolicyCount, policiesByOwner, premiumCalendar, setModal, removeItem, updateItem, liabilities, familyMembers, cashTotal, investmentNetWorth, annualSummary, insuranceNeedsYearsOverride, setField }) {
+function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePolicyCount, policiesByOwner, premiumCalendar, setModal, removeItem, updateItem, liabilities, familyMembers, cashTotal, investmentNetWorth, liquidAssetsValue, annualSummary, insuranceNeedsYearsOverride, setField }) {
   const totalLifeCoverage = coverageTargets.find((c) => c.label.includes("ชีวิต"))?.current || 0;
   const maxCalendar = Math.max(...premiumCalendar.map((m) => m.total), 1);
   const currentMonthAbbr = new Date().toLocaleDateString("en-US", { month: "short" });
@@ -4770,11 +4967,18 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
     .reduce((min, a) => (min === null || a < min ? a : min), null);
   const autoYears = youngestChildAge !== null ? Math.max(22 - youngestChildAge, 0) : 15;
   const yearsNeeded = insuranceNeedsYearsOverride ?? autoYears;
-  const annualFamilyExpense = annualSummary.totalFixedExpenses + annualSummary.totalVariableExpenses;
+  // Debts are counted on their own (uncovered balance above; MRTA pays the rest), so their
+  // installments are taken out of the yearly family expense to avoid counting them twice.
+  const annualFamilyExpense = Math.max(annualSummary.totalFixedExpenses + annualSummary.totalVariableExpenses - (annualSummary.totalDebtPayments || 0), 0);
   const incomeReplacementNeed = annualFamilyExpense * yearsNeeded;
-  const liquidAssets = cashTotal + investmentNetWorth;
+  // Liquid = cash + funds + stocks + metals. The home, land and the clinic are not counted.
+  const liquidAssets = liquidAssetsValue ?? cashTotal;
+  // Only policies on the main earner's life pay out when the income stops.
+  const primary = familyMembers.find((m) => m.relationship === "Primary Member") || familyMembers.find((m) => m.familyRole === "admin");
+  const primaryNames = primary ? [primary.nickname, primary.fullNameTh, primary.fullNameEn].filter(Boolean).map((x) => String(x).trim().toLowerCase()) : [];
+  const isPrimaryPolicy = (p) => !primaryNames.length || ownerNameParts(p.owner).some((part) => primaryNames.includes(part));
   const existingLifeCoverage = policies
-    .filter((p) => policyInForce(p) && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย"))
+    .filter((p) => policyInForce(p) && isPrimaryPolicy(p) && !String(p.type || "").includes("สุขภาพ") && !String(p.type || "").includes("โรคร้าย"))
     .reduce((s, p) => s + Number(p.sumAssured || 0), 0);
   const totalNeed = uncoveredDebt + incomeReplacementNeed - liquidAssets;
   const gap = totalNeed - existingLifeCoverage;
@@ -4811,6 +5015,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>ค่าใช้จ่ายครอบครัว/ปี</div>
             <div style={{ fontFamily: "JetBrains Mono", fontSize: "1.05rem", marginTop: 3 }}>{fmtCompact(annualFamilyExpense)}</div>
+            <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>ไม่รวมค่าผ่อนหนี้ (นับแยกแล้ว)</div>
           </div>
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>จำนวนปีที่ต้องคุ้มครอง</div>
@@ -4824,7 +5029,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>สินทรัพย์สภาพคล่อง</div>
             <div style={{ fontFamily: "JetBrains Mono", fontSize: "1.05rem", color: "#4FA37B", marginTop: 3 }}>{fmtCompact(liquidAssets)}</div>
-            <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>เงินสด + พอร์ตลงทุน</div>
+            <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>เงินสด + กองทุน + หุ้น + ทองคำ (ไม่รวมบ้าน ที่ดิน ธุรกิจ)</div>
           </div>
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>ทุนประกันชีวิตที่ควรมี</div>
@@ -4833,6 +5038,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>ทุนประกันชีวิตที่มีอยู่แล้ว</div>
             <div style={{ fontFamily: "JetBrains Mono", fontSize: "1.05rem", color: "#5B84B1", marginTop: 3 }}>{fmtCompact(existingLifeCoverage)}</div>
+            {primary && <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>เฉพาะกรมธรรม์ของ {primary.nickname || primary.fullNameTh}</div>}
           </div>
         </div>
         <div style={{ fontSize: "10px", color: "#8A93A0" }}>
@@ -4892,7 +5098,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
         <ResponsiveContainer width="100%" height={200}>
           <BarChart data={premiumCalendar}>
             <CartesianGrid stroke="#1E2A38" vertical={false} />
-            <XAxis dataKey="month" tick={{ fill: "#8A93A0", fontSize: 11 }} axisLine={{ stroke: "#2A3949" }} tickLine={false} />
+            <XAxis dataKey="month" tickFormatter={(m) => MONTH_TH[m] || m} tick={{ fill: "#8A93A0", fontSize: 11 }} axisLine={{ stroke: "#2A3949" }} tickLine={false} />
             <YAxis tickFormatter={fmtCompact} tick={{ fill: "#8A93A0", fontSize: 11 }} axisLine={false} tickLine={false} width={55} />
             <Tooltip
               contentStyle={{ background: "#1E2A38", border: "1px solid #2A3949", borderRadius: 8, fontFamily: "JetBrains Mono", fontSize: 12 }}
@@ -4910,7 +5116,7 @@ function InsuranceTab({ policies, coverageTargets, notes, totalPremium, activePo
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-4">
           {premiumCalendar.filter((m) => m.total > 0).map((m) => (
             <div key={m.month} className="p-2.5 rounded-lg" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
-              <div style={{ fontSize: "11px", color: "#8A93A0" }}>{m.month}</div>
+              <div style={{ fontSize: "11px", color: "#8A93A0" }}>{MONTH_TH[m.month] || m.month}</div>
               <div style={{ fontFamily: "JetBrains Mono", fontSize: "13px" }}>{fmtCompact(m.total)}</div>
             </div>
           ))}
@@ -5100,10 +5306,10 @@ function EstateChecklistDot({ done }) {
   );
 }
 
-function EstateTab({ data, netWorth, cashTotal, businessEquityValue, realEstateValue, familyMembers, setModal, removeItem, updateItem, updateSettings, setField }) {
+function EstateTab({ data, netWorth, cashTotal, liquidAssetsValue, businessEquityValue, realEstateValue, familyMembers, setModal, removeItem, updateItem, updateSettings, setField }) {
   const will = data.estateWill || {};
   const illiquidTotal = businessEquityValue + realEstateValue;
-  const liquidTotal = netWorth - illiquidTotal;
+  const liquidTotal = liquidAssetsValue ?? netWorth - illiquidTotal;
   const uncoveredDebt = data.liabilities
     .filter((l) => l.status !== "Closed" && l.status !== "Paid" && l.mrtaInsurance !== "มี")
     .reduce((s, l) => s + Number(l.currentBalance || 0), 0);
@@ -5139,7 +5345,7 @@ function EstateTab({ data, netWorth, cashTotal, businessEquityValue, realEstateV
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>สินทรัพย์สภาพคล่อง</div>
             <div style={{ fontFamily: "JetBrains Mono", fontSize: "1.15rem", color: "#4FA37B", marginTop: 3 }}>{fmtCompact(liquidTotal)}</div>
-            <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>เงินสด/พอร์ต ไม่รวมธุรกิจ+อสังหาฯ</div>
+            <div style={{ fontSize: "9.5px", color: "#8A93A0", marginTop: 2 }}>เงินสด + กองทุน + หุ้น + ทองคำ</div>
           </div>
           <div className="p-3 rounded-xl" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
             <div style={{ fontSize: "10.5px", color: "#8A93A0" }}>สินทรัพย์สภาพไม่คล่อง</div>
@@ -5312,6 +5518,10 @@ function EstateTab({ data, netWorth, cashTotal, businessEquityValue, realEstateV
           <div style={{ fontFamily: "Fraunces", fontSize: "1.1rem" }}>Beneficiary Cross-Check</div>
         </div>
         <div style={{ fontSize: "11px", color: "#8A93A0", marginBottom: 14 }}>ผู้รับผลประโยชน์จากแท็บประกัน — ตรวจสอบว่ายังตรงกับเจตนารมณ์ปัจจุบันไหม</div>
+        <datalist id="beneficiary-suggestions">
+          <option value="ทายาทโดยธรรม" />
+          {familyMembers.map((m) => (m.nickname ? <option key={m.id} value={m.nickname} /> : null))}
+        </datalist>
         {data.insurancePolicies.length ? (
           <div className="flex flex-col gap-2">
             {data.insurancePolicies.map((p) => {
@@ -5320,7 +5530,17 @@ function EstateTab({ data, netWorth, cashTotal, businessEquityValue, realEstateV
                 <div key={p.id} className="flex items-center justify-between gap-3 p-3 rounded-lg flex-wrap" style={{ background: "#101820", border: "1px solid #1E2A38" }}>
                   <div>
                     <div style={{ fontSize: "13px" }}>{p.policyName}</div>
-                    <div style={{ fontSize: "11.5px", color: "#8A93A0" }}>ผู้รับผลประโยชน์: {p.beneficiary || "-"}</div>
+                    <div style={{ fontSize: "11.5px", color: "#8A93A0" }}>
+                      ผู้รับผลประโยชน์:{" "}
+                      <EditableText
+                        allowClear
+                        listId="beneficiary-suggestions"
+                        placeholder="เช่น ทายาทโดยธรรม"
+                        value={p.beneficiary || "-"}
+                        onSave={(v) => updateItem("insurancePolicies", p.id, { beneficiary: v })}
+                        style={{ fontSize: "11.5px", color: p.beneficiary && p.beneficiary !== "-" ? "#EAE7E0" : "#C1554A" }}
+                      />
+                    </div>
                   </div>
                   <div className="flex rounded-full overflow-hidden" style={{ border: "1px solid #2A3949" }}>
                     <button
@@ -5998,6 +6218,11 @@ function DebtTab({
                         <option value="reducing">ลดต้นลดดอก</option>
                         <option value="flat">คงที่</option>
                       </select>
+                      {l.interestType === "flat" && (
+                        <div style={{ fontSize: "10px", color: "#8A93A0" }} title="ดอกเบี้ยคงที่คิดจากเงินต้นเดิมทั้งสัญญา เทียบเป็นแบบลดต้นลดดอกได้ประมาณนี้ (ใช้จัดลำดับ Avalanche)">
+                          ≈ {effectiveAPR(l).toFixed(2)}% แบบลดต้นลดดอก
+                        </div>
+                      )}
                     </div>
                     <div>
                       <div style={{ color: "#8A93A0" }}>ผ่อน/เดือน</div>
@@ -6501,7 +6726,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                   label="หมวดหมู่"
                   value={form.category}
                   onChange={(e) => set("category", e.target.value)}
-                  options={["เงินสด", "การลงทุน", "ธุรกิจ", "อสังหาริมทรัพย์", "ยานพาหนะ", "คริปโต", "อื่นๆ"]}
+                  options={OTHER_ASSET_CATEGORIES}
                 />
                 <div className="grid grid-cols-2 gap-3">
                   <InputField label="มูลค่า (บาท)" type="number" value={form.value} onChange={(e) => set("value", e.target.value)} placeholder="0" />
