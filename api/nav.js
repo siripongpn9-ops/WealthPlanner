@@ -138,14 +138,16 @@ export default async function handler(req, res) {
   // One symbol at a time — the SEC API answers parallel bursts with empty responses.
   for (const sym of symbols) {
     // 1) Finnomena: daily NAV
+    let fnError = "";
     try {
       const fn = await fnLatest(sym);
       if (fn) {
         results[sym] = fn;
         continue;
       }
+      fnError = "not listed";
     } catch (e) {
-      results[sym] = { error: "finnomena_error", message: String(e.message || e) };
+      fnError = String(e.message || e);
     }
     // 2) SEC Thailand (official, but lags about two weeks and misses some funds)
     if (!keys().length) {
@@ -161,6 +163,7 @@ export default async function handler(req, res) {
       const nav = await latestNav(info, sym);
       if (nav?.ambiguous) results[sym] = { error: "ambiguous_class", classes: nav.ambiguous, proj_id: info.proj_id };
       else results[sym] = nav ? { ...nav, source: "sec", proj_id: info.proj_id, name: info.name } : { error: "no_nav", proj_id: info.proj_id };
+      if (fnError) results[sym].finnomena = fnError;
     } catch (e) {
       results[sym] = { error: "api_error", message: String(e.message || e) };
     }
