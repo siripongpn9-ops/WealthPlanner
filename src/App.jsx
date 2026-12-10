@@ -3777,7 +3777,9 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
         if (r && r.nav) {
           updateItem(removeKey, it.id, { currentPrice: r.nav, navDate: r.date });
           ok++;
-        } else if (it.symbol) failed.push(it.symbol);
+        } else if (it.symbol) {
+          failed.push(r?.classes?.length ? `${it.symbol} (กองนี้มีหลายคลาส ให้ใช้ชื่อคลาส เช่น ${r.classes.slice(0, 4).join(" / ")})` : it.symbol);
+        }
       });
       setNavStatus({ ok, failed: [...new Set(failed)] });
     } catch (e) {
