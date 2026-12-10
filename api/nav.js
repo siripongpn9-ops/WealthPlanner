@@ -10,16 +10,40 @@ function keys() {
   return [process.env.SEC_API_KEY, process.env.SEC_API_KEY_2].filter(Boolean);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// GET with the primary key, then the secondary one on auth/quota errors. An empty body
+// (the API sends one when there is no data, or when it is busy) is retried twice, then read as "no items".
 async function secGet(path) {
   const ks = keys();
   let lastErr;
   for (const key of ks) {
-    const res = await fetch(BASE + path, { headers: { "Ocp-Apim-Subscription-Key": key, Accept: "application/json" } });
-    if (res.ok) return res.json();
-    lastErr = new Error(`SEC API ${res.status}`);
-    if (res.status !== 401 && res.status !== 403 && res.status !== 429) break; // only retry with the other key on auth/quota errors
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(BASE + path, { headers: { "Ocp-Apim-Subscription-Key": key, Accept: "application/json" } });
+      if (res.status === 429) { lastErr = new Error("SEC API 429"); await sleep(800 * (attempt + 1)); continue; }
+      if (!res.ok) { lastErr = new Error(`SEC API ${res.status}`); break; }
+      const text = await res.text();
+      if (text.trim()) return JSON.parse(text);
+      if (res.status === 204 || attempt === 2) return { items: [] };
+      await sleep(400 * (attempt + 1));
+    }
+    if (lastErr && !/40[13]|429/.test(lastErr.message)) break;
   }
-  throw lastErr || new Error("no key");
+  if (lastErr) throw lastErr;
+  return { items: [] };
+}
+
+// Follow next_cursor for up to `maxPages` pages.
+async function secGetAll(path, maxPages = 6) {
+  let items = [];
+  let cursor = "";
+  for (let i = 0; i < maxPages; i++) {
+    const data = await secGet(path + (cursor ? `&next_cursor=${encodeURIComponent(cursor)}` : ""));
+    items = items.concat(data.items || []);
+    cursor = data.next_cursor || "";
+    if (!cursor) break;
+  }
+  return items;
 }
 
 const norm = (s) => String(s || "").trim().toUpperCase();
@@ -31,15 +55,17 @@ async function resolve(symbol) {
   const m = /^(.*)-[A-Z0-9]{1,4}$/.exec(symbol); // GOLD-RMF-A → also search GOLD-RMF
   if (m) candidates.push(m[1]);
   for (const q of candidates) {
-    const data = await secGet(`/v2/fund/general-info/profiles?page_size=100&fund_status=Registered&project_info=${encodeURIComponent(q)}`);
-    const items = data.items || [];
+    const items = await secGetAll(`/v2/fund/general-info/profiles?page_size=100&fund_status=Registered&project_info=${encodeURIComponent(q)}`, 3);
     const byClass = items.find((p) => norm(p.fund_class_name) === symbol);
-    const byAbbr = items.find((p) => norm(p.proj_abbr_name) === symbol);
-    const hit = byClass || byAbbr;
+    const byAbbr = items.filter((p) => norm(p.proj_abbr_name) === symbol);
+    const hit = byClass || byAbbr[0];
     if (hit) {
+      // Matched by fund name: if the fund has several classes, remember them so the NAV step can pick one.
+      const classes = byClass ? [] : [...new Set(byAbbr.map((p) => p.fund_class_name).filter(Boolean))];
       const out = {
         proj_id: hit.proj_id,
         fund_class_name: byClass ? hit.fund_class_name : "",
+        classes,
         name: hit.proj_name_th || hit.proj_name_en || symbol,
       };
       projCache.set(symbol, out);
@@ -55,13 +81,16 @@ function isoDaysAgo(n) {
 }
 
 async function latestNav(info, symbol) {
-  const params = new URLSearchParams({ page_size: "100", proj_id: info.proj_id, start_nav_date: isoDaysAgo(21), end_nav_date: isoDaysAgo(0) });
+  const params = new URLSearchParams({ page_size: "100", proj_id: info.proj_id, start_nav_date: isoDaysAgo(10), end_nav_date: isoDaysAgo(0) });
   if (info.fund_class_name) params.set("fund_class_name", info.fund_class_name);
-  const data = await secGet(`/v2/fund/daily-info/nav?${params.toString()}`);
-  let rows = (data.items || []).filter((r) => r.last_val != null);
+  let rows = (await secGetAll(`/v2/fund/daily-info/nav?${params.toString()}`)).filter((r) => r.last_val != null);
   // A multi-class fund returns every class — keep the one that matches the symbol when we can tell.
   const classRows = rows.filter((r) => norm(r.fund_class_name) === symbol);
   if (classRows.length) rows = classRows;
+  const classesSeen = [...new Set(rows.map((r) => r.fund_class_name).filter(Boolean))];
+  if (!info.fund_class_name && !classRows.length && classesSeen.length > 1) {
+    return { ambiguous: classesSeen };
+  }
   if (!rows.length) return null;
   rows.sort((a, b) => String(b.nav_date).localeCompare(String(a.nav_date)));
   return { nav: Number(rows[0].last_val), date: String(rows[0].nav_date).slice(0, 10) };
@@ -79,20 +108,22 @@ export default async function handler(req, res) {
     return;
   }
   const results = {};
-  await Promise.all(
-    symbols.map(async (sym) => {
-      try {
-        const info = await resolve(sym);
-        if (!info) {
-          results[sym] = { error: "not_found" };
-          return;
-        }
-        const nav = await latestNav(info, sym);
-        results[sym] = nav ? { ...nav, proj_id: info.proj_id, name: info.name } : { error: "no_nav", proj_id: info.proj_id };
-      } catch (e) {
-        results[sym] = { error: "api_error", message: String(e.message || e) };
+  // One symbol at a time — the SEC API answers parallel bursts with empty responses.
+  for (const sym of symbols) {
+    try {
+      const info = await resolve(sym);
+      if (!info) {
+        results[sym] = { error: "not_found" };
+        continue;
       }
-    })
-  );
+      const nav = await latestNav(info, sym);
+      if (nav?.ambiguous) results[sym] = { error: "ambiguous_class", classes: nav.ambiguous, proj_id: info.proj_id };
+      else results[sym] = nav ? { ...nav, proj_id: info.proj_id, name: info.name } : { error: "no_nav", proj_id: info.proj_id };
+    } catch (e) {
+      results[sym] = { error: "api_error", message: String(e.message || e) };
+    }
+  }
   res.status(200).json({ results, fetchedAt: new Date().toISOString() });
 }
+
+export const config = { maxDuration: 60 };
