@@ -345,6 +345,16 @@ function toAdYear(v) {
   return y;
 }
 
+// Custom bills from ปฏิทินจ่ายเงินรายเดือน: startYear/endYear limit the years they apply to.
+// Bills saved before these fields existed apply to every year.
+function billDueInYear(b, year) {
+  const sy = toAdYear(b.startYear);
+  const ey = toAdYear(b.endYear);
+  if (sy !== null && year < sy) return false;
+  if (ey !== null && year > ey) return false;
+  return true;
+}
+
 // Does this policy still bill a premium in `year`? Uses the start date, the optional
 // "pay premiums until" year (premiumEndYear), then the maturity date. Missing fields don't hide it.
 function policyDueInYear(p, year) {
@@ -406,7 +416,7 @@ function buildMonthlyBills(data, year) {
   });
 
   data.customBills.forEach((b) => {
-    if (!b.amount) return;
+    if (!b.amount || !billDueInYear(b, year)) return;
     const item = { key: `bill-${b.id}`, name: b.name, category: b.category || "อื่นๆ", amount: Number(b.amount), source: "custom", dueDay: b.dueDay || null };
     if (b.month === "Monthly") MONTH_ORDER.forEach((m) => byMonth[m].push({ ...item }));
     else if (MONTH_ORDER.includes(b.month)) byMonth[b.month].push(item);
@@ -1619,19 +1629,20 @@ function WealthVitalityDashboard({ cloud = null }) {
     return MONTH_ORDER[Number(mm) - 1];
   }, [cashflowMonth]);
   const cfYearMatchesThisYear = cashflowMonth.slice(0, 4) === String(new Date().getFullYear());
+  const cfYear = Number(cashflowMonth.slice(0, 4));
 
   // Insurance premiums due this month, pulled automatically from the ประกัน tab — no need to log them twice.
   // Reuses the same billStatus key ("ins-{policyId}") as the ปฏิทินจ่ายเงินรายเดือน tab, so paid/unpaid stays in sync everywhere.
   const cfInsurancePremiumItems = useMemo(() => {
     const items = [];
     data.insurancePolicies.forEach((p) => {
-      if (!policyPaysPremium(p)) return;
+      if (!policyPaysPremium(p) || !policyDueInYear(p, cfYear)) return;
       let amount = null;
       if (p.paymentMonth === cfMonthAbbrev) amount = Number(p.premium);
       else if (p.paymentMonth === "Monthly") amount = Number(p.premium) / 12;
       if (!amount) return;
       const billKey = `ins-${p.id}`;
-      const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+      const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-ins-${p.id}-${cashflowMonth}`,
         date: `${cashflowMonth}-01`,
@@ -1658,7 +1669,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const [cfY, cfM] = cashflowMonth.split("-").map(Number);
       if (cfY && cfM && !debtDueInMonth(l, cfY, cfM - 1)) return;
       const billKey = `debt-${l.id}`;
-      const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+      const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-debt-${l.id}-${cashflowMonth}`,
         date: `${cashflowMonth}-01`,
@@ -1682,7 +1693,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     data.domesticFunds.forEach((f) => {
       if (!f.dcaMonth) return;
       const billKey = `dca-fund-${f.id}`;
-      const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+      const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-dca-fund-${f.id}-${cashflowMonth}`,
         date: `${cashflowMonth}-01`,
@@ -1700,7 +1711,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     data.offshoreStocks.forEach((st) => {
       if (!st.dcaMonth) return;
       const billKey = `dca-stock-${st.id}`;
-      const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+      const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-dca-stock-${st.id}-${cashflowMonth}`,
         date: `${cashflowMonth}-01`,
@@ -1731,11 +1742,11 @@ function WealthVitalityDashboard({ cloud = null }) {
   const cfCustomBillItems = useMemo(() => {
     const items = [];
     data.customBills.forEach((b) => {
-      if (!b.amount) return;
+      if (!b.amount || !billDueInYear(b, cfYear)) return;
       const dueThisMonth = b.month === "Monthly" || b.month === cfMonthAbbrev;
       if (!dueThisMonth) return;
       const billKey = `bill-${b.id}`;
-      const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+      const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-bill-${b.id}-${cashflowMonth}`,
         date: `${cashflowMonth}-01`,
@@ -1758,7 +1769,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     const amount = Number(data.cashflowSettings.taxReservePerMonth || 0);
     if (!amount) return [];
     const billKey = "tax-reserve";
-    const paid = cfYearMatchesThisYear ? !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev)] : null;
+    const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
     return [{
       id: `virtual-tax-${cashflowMonth}`,
       date: `${cashflowMonth}-01`,
@@ -1792,7 +1803,7 @@ function WealthVitalityDashboard({ cloud = null }) {
   const cfClosingCash = cfOpeningCash + cfNet;
 
   const cfUnpaidBillsRemaining = useMemo(() => {
-    if (!cfYearMatchesThisYear) return 0;
+    if (!cfYearMatchesThisYear) return 0; // forecast only makes sense for the current month's year
     // Only truly "upcoming" scheduled items (insurance/debt/DCA/custom bills) belong here — real transactions
     // (source: "transaction") already happened and are already subtracted once via cfCashOut/cfClosingCash,
     // so including them here would double-subtract the same money.
@@ -1852,7 +1863,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const cashIn = monthTx.filter((t) => t.type === "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0);
       const txOut = monthTx.filter((t) => t.type !== "รายรับ").reduce((s, t) => s + Number(t.amount || 0), 0);
       const insTotal = data.insurancePolicies.reduce((s, p) => {
-        if (!policyPaysPremium(p)) return s;
+        if (!policyPaysPremium(p) || !policyDueInYear(p, Number(year))) return s;
         if (p.paymentMonth === mAbbrev) return s + Number(p.premium);
         if (p.paymentMonth === "Monthly") return s + Number(p.premium) / 12;
         return s;
@@ -1868,15 +1879,16 @@ function WealthVitalityDashboard({ cloud = null }) {
         data.domesticFunds.reduce((s, f) => s + Number(f.dcaMonth || 0), 0) +
         data.offshoreStocks.reduce((s, st) => s + Number(st.dcaMonth || 0), 0);
       const billTotal = data.customBills.reduce((s, b) => {
-        if (!b.amount) return s;
+        if (!b.amount || !billDueInYear(b, Number(year))) return s;
         return b.month === "Monthly" || b.month === mAbbrev ? s + Number(b.amount) : s;
       }, 0);
-      const cashOut = txOut + insTotal + debtTotal + dcaTotal + billTotal;
+      const taxTotal = Number(data.cashflowSettings?.taxReservePerMonth || 0);
+      const cashOut = txOut + insTotal + debtTotal + dcaTotal + billTotal + taxTotal;
       const net = cashIn - cashOut;
       cumulative += net;
       return { month: mAbbrev, cashIn, cashOut, net, cumulative, monthKey };
     });
-  }, [data.transactions, data.insurancePolicies, data.liabilities, data.domesticFunds, data.offshoreStocks, data.customBills, cashflowMonth, cashflowMemberFilter]);
+  }, [data.transactions, data.insurancePolicies, data.liabilities, data.domesticFunds, data.offshoreStocks, data.customBills, data.cashflowSettings, cashflowMonth, cashflowMemberFilter]);
 
   /* ---------- Annual Summary (ภาพรวมหน้าแรก) — derived from the same transactions ledger as กระแสเงินสด ---------- */
   const annualSummary = useMemo(() => {
@@ -1889,7 +1901,7 @@ function WealthVitalityDashboard({ cloud = null }) {
     const virtualYearItems = [];
     MONTH_ORDER.forEach((mAbbrev, mIdx) => {
       data.insurancePolicies.forEach((p) => {
-        if (!policyPaysPremium(p)) return;
+        if (!policyPaysPremium(p) || !policyDueInYear(p, year)) return;
         let amount = null;
         if (p.paymentMonth === mAbbrev) amount = Number(p.premium);
         else if (p.paymentMonth === "Monthly") amount = Number(p.premium) / 12;
@@ -1909,7 +1921,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const taxReserve = Number(data.cashflowSettings?.taxReservePerMonth || 0);
       if (taxReserve) virtualYearItems.push({ type: "รายจ่าย", flowCategory: "ภาษี", amount: taxReserve });
       data.customBills.forEach((b) => {
-        if (!b.amount) return;
+        if (!b.amount || !billDueInYear(b, year)) return;
         if (b.month === "Monthly" || b.month === mAbbrev) {
           const flowCat = { สาธารณูปโภค: "สาธารณูปโภค", การศึกษา: "การศึกษา", ประกัน: "ประกัน", ผ่อนหนี้: "ชำระหนี้", อื่นๆ: "อื่นๆ" }[b.category] || "อื่นๆ";
           virtualYearItems.push({ type: "รายจ่าย", flowCategory: flowCat, amount: Number(b.amount) });
@@ -2159,6 +2171,18 @@ function WealthVitalityDashboard({ cloud = null }) {
   }
   function updateSettings(key, patch) {
     setData((d) => ({ ...d, [key]: { ...d[key], ...patch } }));
+  }
+  // Delete a custom bill from `year` on: earlier years keep it (history), or remove it fully if it started that year.
+  function removeBillFromYear(id, year) {
+    const b = data.customBills.find((x) => x.id === id);
+    if (!b) return;
+    const sy = toAdYear(b.startYear);
+    if (sy !== null && sy >= year) {
+      removeItem("customBills", id);
+      return;
+    }
+    updateItem("customBills", id, { endYear: year - 1 });
+    showToast(`หยุดรายการ "${b.name}" ตั้งแต่ปี ${year + 543} — ปีก่อนหน้ายังเก็บไว้`);
   }
   function setField(key, value) {
     setData((d) => ({ ...d, [key]: value }));
@@ -2495,6 +2519,7 @@ function WealthVitalityDashboard({ cloud = null }) {
 
         {tab === "bills" && (
           <MonthlyBillsTab
+            removeBillFromYear={removeBillFromYear}
             monthlyBillsByMonth={billsViewByMonth}
             monthlyBillsSummary={billsViewSummary}
             year={billsYear}
@@ -4491,7 +4516,7 @@ function CashflowTab({
         <div className="flex items-center justify-between mb-4">
           <div style={{ fontFamily: "Fraunces", fontSize: "1.1rem" }}>Monthly Timeline</div>
           <button
-            onClick={() => setModal({ type: "transaction" })}
+            onClick={() => setModal({ type: "transaction", preset: { date: cashflowMonth === new Date().toISOString().slice(0, 7) ? todayStr() : `${cashflowMonth}-01` } })}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs"
             style={{ background: "#C9A227", color: "#101820", fontWeight: 600 }}
           >
@@ -4544,7 +4569,7 @@ function CashflowTab({
                   </div>
                   {t.isVirtual ? (
                     <button
-                      onClick={() => toggleBillPaid(t.billKey, cfMonthAbbrev)}
+                      onClick={() => toggleBillPaid(t.billKey, cfMonthAbbrev, Number(String(t.date).slice(0, 4)))}
                       className="px-1.5 py-0.5 rounded-full"
                       style={{
                         background: t.paid ? "#4FA37B22" : "#8A93A022",
@@ -4661,7 +4686,7 @@ const CATEGORY_COLORS = {
   ค่าใช้จ่ายธุรกิจ: "#5B84B1",
 };
 
-function MonthlyBillsTab({ monthlyBillsByMonth, monthlyBillsSummary, year, setYear, currentYear, minYear, maxYear, yearOverview, billStatus, billStatusKey, toggleBillPaid, customBills, setModal, removeItem, updateItem }) {
+function MonthlyBillsTab({ removeBillFromYear, monthlyBillsByMonth, monthlyBillsSummary, year, setYear, currentYear, minYear, maxYear, yearOverview, billStatus, billStatusKey, toggleBillPaid, customBills, setModal, removeItem, updateItem }) {
   const isThisYear = year === currentYear;
   const currentMonthAbbr = isThisYear ? MONTH_ORDER[new Date().getMonth()] : null;
   const [activeMonth, setActiveMonth] = useState(MONTH_ORDER[new Date().getMonth()]);
@@ -4825,7 +4850,7 @@ function MonthlyBillsTab({ monthlyBillsByMonth, monthlyBillsSummary, year, setYe
         <div className="flex items-center justify-between mb-1">
           <div style={{ fontFamily: "Fraunces", fontSize: "1.2rem" }}>รายการเดือน{MONTH_TH[activeMonth]} {yearLabel(year)}</div>
           <button
-            onClick={() => setModal({ type: "bill" })}
+            onClick={() => setModal({ type: "bill", preset: { year } })}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs"
             style={{ background: "#C9A227", color: "#101820", fontWeight: 600 }}
           >
@@ -4920,7 +4945,7 @@ function MonthlyBillsTab({ monthlyBillsByMonth, monthlyBillsSummary, year, setYe
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        removeItem("customBills", item.key.replace("bill-", ""));
+                        removeBillFromYear(item.key.replace("bill-", ""), year);
                       }}
                       style={{ color: "#8A93A0" }}
                     >
@@ -6575,7 +6600,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
     if (type === "businessEquity") return { name: "", subCategory: "Startup Shares", ownershipPct: "", avgCost: "", currentValue: "", dividendYr: "", asOfDate: todayStr(), owners: [], heirs: [], confidence: "", documentLocation: "", story: "" };
     if (type === "transaction")
       return {
-        date: todayStr(), type: "รายจ่าย", category: "", flowCategory: "", amount: "", memberId: "", note: "",
+        date: modal.preset?.date || todayStr(), type: "รายจ่าย", category: "", flowCategory: "", amount: "", memberId: "", note: "",
         frequency: "once", occurrences: "12",
       };
     if (type === "policy")
@@ -6583,7 +6608,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
         owner: modal.preset?.owner || "", company: "", policyName: "", type_: "ประกันชีวิต", policyNumber: "",
         startDate: "", maturityDate: "", premiumEndYear: "", sumAssured: "", cashSurrenderValue: "", paymentMonth: "Jan", premium: "", beneficiary: "", status: "Active",
       };
-    if (type === "bill") return { name: "", category: "อื่นๆ", amount: "", month: "Monthly", dueDay: "" };
+    if (type === "bill") return { name: "", category: "อื่นๆ", amount: "", month: "Monthly", dueDay: "", startYear: modal.preset?.year || new Date().getFullYear(), scope: "ทุกปีตั้งแต่ปีที่เลือก" };
     if (type === "coverageTarget") return { label: "", current: "", target: "", unit: "บาท" };
     if (type === "note") return { title: "", detail: "", icon: "estimate" };
     if (type === "familyMember")
@@ -6726,7 +6751,12 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
       });
     } else if (type === "bill") {
       if (!form.name || !form.amount) return;
-      onSave(keys[type], { name: form.name, category: form.category, amount: Number(form.amount), month: form.month, dueDay: form.dueDay ? Number(form.dueDay) : null });
+      const sy = toAdYear(form.startYear) || new Date().getFullYear();
+      onSave(keys[type], {
+        name: form.name, category: form.category, amount: Number(form.amount), month: form.month, dueDay: form.dueDay ? Number(form.dueDay) : null,
+        startYear: sy,
+        endYear: form.scope === "เฉพาะปีที่เลือก" ? sy : null,
+      });
     } else if (type === "coverageTarget") {
       if (!form.label || !form.target) return;
       onSave(keys[type], { label: form.label, current: Number(form.current || 0), target: Number(form.target), unit: form.unit });
@@ -7132,6 +7162,15 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                     options={["Monthly", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]}
                   />
                   <InputField label="วันที่ต้องจ่าย (1-31)" type="number" value={form.dueDay} onChange={(e) => set("dueDay", e.target.value)} placeholder="เช่น 5" />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <InputField label="เริ่มปี (ค.ศ.)" type="number" value={form.startYear} onChange={(e) => set("startYear", e.target.value)} />
+                  <SelectField
+                    label="ใช้กับ"
+                    value={form.scope}
+                    onChange={(e) => set("scope", e.target.value)}
+                    options={["ทุกปีตั้งแต่ปีที่เลือก", "เฉพาะปีที่เลือก"]}
+                  />
                 </div>
               </>
             )}
