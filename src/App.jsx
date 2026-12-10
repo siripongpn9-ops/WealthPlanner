@@ -1977,8 +1977,20 @@ function WealthVitalityDashboard({ cloud = null }) {
     const oTarget = sumTarget(data.offshoreStocks);
     if (data.domesticFunds.length && Math.abs(dTarget - 100) > 0.5) out.push({ level: "info", tab: "portfolio", text: `เป้าหมาย% ของกองทุนในประเทศรวม ${dTarget}% (ควรเป็น 100%)` });
     if (data.offshoreStocks.length && Math.abs(oTarget - 100) > 0.5) out.push({ level: "info", tab: "portfolio", text: `เป้าหมาย% ของหุ้นต่างประเทศรวม ${oTarget}% (ควรเป็น 100%)` });
-    const dupSymbols = [...new Set(data.domesticFunds.map((f) => f.symbol).filter((sym, i, arr) => sym && arr.indexOf(sym) !== i))];
-    if (dupSymbols.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนในประเทศใช้สัญลักษณ์ซ้ำ: ${dupSymbols.join(", ")} — แตะสัญลักษณ์ในตารางเพื่อแก้` });
+    // Same fund at different brokers is normal. Flag only same symbol + same broker, or same symbol with different prices.
+    const bySymbol = {};
+    data.domesticFunds.forEach((f) => { if (f.symbol) (bySymbol[f.symbol] = bySymbol[f.symbol] || []).push(f); });
+    const dupBroker = [];
+    const priceMismatch = [];
+    Object.entries(bySymbol).forEach(([sym, rows]) => {
+      if (rows.length < 2) return;
+      const brokers = rows.map((r) => r.broker || "-");
+      if (new Set(brokers).size < brokers.length) dupBroker.push(sym);
+      const prices = rows.map((r) => Number(r.currentPrice || 0));
+      if (Math.max(...prices) - Math.min(...prices) > 0.0001) priceMismatch.push(`${sym} (${prices.join(" / ")})`);
+    });
+    if (dupBroker.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนในประเทศบันทึกซ้ำ Broker เดียวกัน: ${dupBroker.join(", ")}` });
+    if (priceMismatch.length) out.push({ level: "info", tab: "portfolio", text: `กองทุนสัญลักษณ์เดียวกันแต่ราคาไม่เท่ากัน: ${priceMismatch.join(", ")} — อัปเดตราคา หรือตรวจว่าใส่สัญลักษณ์ถูกกองไหม` });
     return out;
   }, [cashTotal, data.cashflowSettings, data.insurancePolicies, data.familyMembers, data.liabilities, data.domesticFunds, data.offshoreStocks]);
 
@@ -3829,9 +3841,18 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                           onSave={(v) => updateItem(removeKey, it.id, { symbol: v.toUpperCase() })}
                           style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}
                         />
-                        {visibleItems.some((o) => o.id !== it.id && o.symbol && o.symbol === it.symbol) && (
-                          <span title="สัญลักษณ์ซ้ำกับอีกแถว — ราคาที่ดึงอัตโนมัติจะใช้ราคาเดียวกัน" style={{ color: "#C9A227", marginLeft: 4 }}>⚠</span>
-                        )}
+                        {(() => {
+                          // Same fund held at another broker is fine; flag a same-broker duplicate,
+                          // or rows of one symbol whose prices differ (one price is stale or the symbol is wrong).
+                          const same = visibleItems.filter((o) => o.id !== it.id && o.symbol && o.symbol === it.symbol);
+                          const dupBroker = same.some((o) => (o.broker || "-") === (it.broker || "-"));
+                          const priceDiff = same.some((o) => Math.abs(Number(o.currentPrice || 0) - Number(it.currentPrice || 0)) > 0.0001);
+                          if (!dupBroker && !priceDiff) return null;
+                          const msg = dupBroker
+                            ? "สัญลักษณ์และ Broker ซ้ำกับอีกแถว — อาจบันทึกซ้ำ"
+                            : "สัญลักษณ์เดียวกับอีกแถว แต่ราคาไม่เท่ากัน — ราคาใดราคาหนึ่งอาจเก่า หรือใส่สัญลักษณ์ผิด";
+                          return <span title={msg} style={{ color: "#C9A227", marginLeft: 4 }}>⚠</span>;
+                        })()}
                       </td>
                       <td style={{ fontSize: "12px" }}>
                         <EditableText value={it.broker || "-"} onSave={(v) => updateItem(removeKey, it.id, { broker: v })} style={{ fontSize: "12px" }} listId="broker-suggestions-list" />
