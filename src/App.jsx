@@ -3193,6 +3193,7 @@ function PortfolioTab(props) {
           setModal={setModal}
           removeItem={removeItem}
           updateItem={updateItem}
+          enableNavFetch
         />
       )}
 
@@ -3723,7 +3724,7 @@ function FxRemittanceCard({ remittances, setModal, removeItem, updateItem, usdTh
   );
 }
 
-function FundSection({ title, items, totalValue, totalCost, totalValueTHB, currencySymbol, modalType, removeKey, setModal, removeItem, updateItem, showValueTHB, enableLivePrice, fetchStockPrice, enableLots, plValue }) {
+function FundSection({ title, items, totalValue, totalCost, totalValueTHB, currencySymbol, modalType, removeKey, setModal, removeItem, updateItem, showValueTHB, enableLivePrice, fetchStockPrice, enableLots, plValue, enableNavFetch }) {
   // P/L should only compare invested capital (stock holdings) against its cost — uninvested cash sitting at
   // a broker has no cost basis and isn't "profit", so it must be excluded here even though it's part of totalValue.
   const gainBaseValue = plValue !== undefined ? plValue : totalValue;
@@ -3755,6 +3756,43 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
     }
     setBulkLoading(false);
   }
+
+  // Thai mutual funds: latest NAV from the SEC Thailand Open API through our own /api/nav (the key stays on the server).
+  const [navStatus, setNavStatus] = useState(null); // { loading } | { ok, failed: [...] } | { error }
+  async function fetchAllNav() {
+    const symbols = [...new Set(items.map((it) => String(it.symbol || "").trim().toUpperCase()).filter(Boolean))];
+    if (!symbols.length) return;
+    setNavStatus({ loading: true });
+    try {
+      const res = await fetch(`/api/nav?symbols=${encodeURIComponent(symbols.join(","))}`);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNavStatus({ error: body.error === "no_api_key" ? "ยังไม่ได้ตั้งค่า SEC_API_KEY ใน Vercel" : `ดึง NAV ไม่สำเร็จ (${res.status})` });
+        return;
+      }
+      const failed = [];
+      let ok = 0;
+      items.forEach((it) => {
+        const r = body.results?.[String(it.symbol || "").trim().toUpperCase()];
+        if (r && r.nav) {
+          updateItem(removeKey, it.id, { currentPrice: r.nav, navDate: r.date });
+          ok++;
+        } else if (it.symbol) failed.push(it.symbol);
+      });
+      setNavStatus({ ok, failed: [...new Set(failed)] });
+    } catch (e) {
+      setNavStatus({ error: "เชื่อมต่อไม่ได้ — ลองใหม่อีกครั้ง" });
+    }
+  }
+  // Fetch once on open when any fund's NAV is older than yesterday (NAV is published once per business day).
+  const navAutoRef = useRef(false);
+  useEffect(() => {
+    if (!enableNavFetch || navAutoRef.current) return;
+    navAutoRef.current = true;
+    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    if (items.some((it) => it.symbol && (!it.navDate || it.navDate < yesterday))) fetchAllNav();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Auto-refresh prices once whenever this section is opened — the whole point of the manual button
   // was to avoid stale prices, so doing it automatically on load is strictly easier for the person.
@@ -3803,6 +3841,18 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                 {hideSoldOut ? `+${soldOutCount} ที่ขายหมดแล้ว (ซ่อนอยู่)` : `ซ่อนที่ขายหมดแล้ว (${soldOutCount})`}
               </button>
             )}
+            {enableNavFetch && (
+              <button
+                onClick={fetchAllNav}
+                disabled={navStatus?.loading}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs"
+                style={{ background: "#1E2A38", border: "1px solid #2A3949", color: "#EAE7E0" }}
+                title="ดึง NAV ล่าสุดที่ประกาศจาก ก.ล.ต. (SEC Open Data)"
+              >
+                <TrendingUp size={13} />
+                {navStatus?.loading ? "กำลังดึง NAV..." : "ดึง NAV ทั้งหมด"}
+              </button>
+            )}
             {enableLivePrice && (
               <button
                 onClick={fetchAll}
@@ -3821,6 +3871,13 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
         </div>
         {visibleItems.length ? (
           <div className="overflow-x-auto">
+            {enableNavFetch && navStatus && !navStatus.loading && (
+              <div className="mb-2" style={{ fontSize: "11px", color: navStatus.error ? "#C1554A" : navStatus.failed?.length ? "#C9A227" : "#4FA37B" }}>
+                {navStatus.error
+                  ? navStatus.error
+                  : `อัปเดต NAV แล้ว ${navStatus.ok} แถว${navStatus.failed?.length ? ` · หาไม่เจอ: ${navStatus.failed.join(", ")} (ตรวจว่าสัญลักษณ์ตรงกับชื่อย่อกองทุน/ชื่อคลาสของ ก.ล.ต.)` : ""}`}
+              </div>
+            )}
             <table>
               <thead>
                 <tr>
@@ -3880,7 +3937,7 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                         <span className="flex items-center gap-1 justify-end">
-                          <EditableNumber value={it.currentPrice} onSave={(v) => updateItem(removeKey, it.id, { currentPrice: v })} />
+                          <EditableNumber value={it.currentPrice} onSave={(v) => updateItem(removeKey, it.id, { currentPrice: v, navDate: null })} />
                           {enableLivePrice && it.symbol && (
                             <button
                               onClick={() => fetchOne(it)}
@@ -3893,7 +3950,12 @@ function FundSection({ title, items, totalValue, totalCost, totalValueTHB, curre
                           )}
                         </span>
                       </td>
-                      <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>{currencySymbol}{Math.round(value).toLocaleString()}</td>
+                      <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
+                        {currencySymbol}{Math.round(value).toLocaleString()}
+                        {enableNavFetch && it.navDate && (
+                          <div style={{ fontSize: "9.5px", color: "#8A93A0" }} title="วันที่ของ NAV ที่ใช้คำนวณ">NAV {it.navDate.slice(8, 10)}/{it.navDate.slice(5, 7)}</div>
+                        )}
+                      </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: itemGain >= 0 ? "#4FA37B" : "#C1554A" }}>
                         {itemGain >= 0 ? "+" : ""}{itemGainPct.toFixed(1)}%
                       </td>
