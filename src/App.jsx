@@ -377,12 +377,24 @@ function contractInstallmentsLeft(l, todayISO = todayStr()) {
   return n;
 }
 
+// Money that actually leaves the account for a loan in a given month: the installment, plus the monthly
+// prepayment when the user marked it as real ("โปะจริงทุกเดือน") from that month on.
+function debtCashOut(l, year, monthIdx0) {
+  const base = Number(l.monthlyPayment || 0);
+  if (!l.extraIsReal || !(Number(l.extraMonthly) > 0)) return base;
+  const since = dateToMonthIndex(l.extraRealSince);
+  if (since !== null && year * 12 + monthIdx0 < since) return base;
+  return base + Number(l.extraMonthly);
+}
+
 function liveDebtBalance(l, todayISO = todayStr()) {
   const typed = Number(l.currentBalance || 0);
   const out = { balance: typed, paymentsApplied: 0 };
   if (l.status === "Closed" || l.status === "Paid" || !l.balanceAsOf || typed <= 0) return out;
   const fixedPrincipal = l.interestType === "fixedPrincipal";
   const payment = fixedPrincipal ? Number(l.principalPerMonth || 0) : Number(l.monthlyPayment || 0);
+  const realExtra = l.extraIsReal ? Number(l.extraMonthly || 0) : 0;
+  const realSince = isoDate(l.extraRealSince);
   if (payment <= 0) return out;
   const asOf = String(l.balanceAsOf).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) || asOf >= todayISO) return out;
@@ -401,7 +413,8 @@ function liveDebtBalance(l, todayISO = todayStr()) {
     if (due > todayISO) break;
     if (endIdx !== null && y * 12 + m > endIdx) break;
     if (due > asOf && (!firstDue || due >= firstDue)) {
-      const principal = fixedPrincipal ? payment : flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12);
+      const extraNow = realExtra > 0 && (!realSince || due >= realSince) ? realExtra : 0;
+      const principal = (fixedPrincipal ? payment : flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12)) + extraNow;
       if (principal <= 0) break; // installment does not even cover interest
       bal = Math.max(0, bal - principal);
       out.paymentsApplied++;
@@ -519,7 +532,7 @@ function buildMonthlyBills(data, year) {
     if (!l.monthlyPayment || l.status === "Closed" || l.status === "Paid") return;
     MONTH_ORDER.forEach((m, idx) => {
       if (!debtDueInMonth(l, year, idx)) return; // before the loan starts / after it ends
-      byMonth[m].push({ key: `debt-${l.id}`, name: l.name, category: "ผ่อนหนี้", amount: Number(l.monthlyPayment), source: "debt", dueDay: debtPayDay(l) });
+      byMonth[m].push({ key: `debt-${l.id}`, name: l.name, category: "ผ่อนหนี้", amount: debtCashOut(l, year, idx), source: "debt", dueDay: debtPayDay(l) });
     });
   });
 
@@ -1847,7 +1860,7 @@ function WealthVitalityDashboard({ cloud = null }) {
         type: "รายจ่าย",
         flowCategory: "ชำระหนี้",
         category: l.name,
-        amount: Number(l.monthlyPayment),
+        amount: debtCashOut(l, cfY, cfM - 1),
         note: "",
         isVirtual: true,
         source: "debt",
@@ -2057,7 +2070,7 @@ function WealthVitalityDashboard({ cloud = null }) {
         (s, l) =>
           !l.monthlyPayment || l.status === "Closed" || l.status === "Paid" || !debtDueInMonth(l, Number(year), idx)
             ? s
-            : s + Number(l.monthlyPayment),
+            : s + debtCashOut(l, Number(year), idx),
         0
       );
       const dcaTotal =
@@ -2095,7 +2108,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       data.liabilities.forEach((l) => {
         if (!l.monthlyPayment || l.status === "Closed" || l.status === "Paid") return;
         if (!debtDueInMonth(l, year, mIdx)) return;
-        virtualYearItems.push({ type: "รายจ่าย", flowCategory: "ชำระหนี้", amount: Number(l.monthlyPayment) });
+        virtualYearItems.push({ type: "รายจ่าย", flowCategory: "ชำระหนี้", amount: debtCashOut(l, year, mIdx) });
       });
       data.domesticFunds.forEach((f) => {
         if (f.dcaMonth) virtualYearItems.push({ type: "เงินออม", flowCategory: "ลงทุน", amount: Number(f.dcaMonth) });
@@ -6837,6 +6850,19 @@ function DebtTab({
                             </span>{" "}
                             บาท
                           </span>
+                          {Number(l.extraMonthly) > 0 && (
+                            <label className="flex items-center gap-1 cursor-pointer" style={{ color: l.extraIsReal ? "#4FA37B" : "#8A93A0" }} title="เปิด = จ่ายโปะนี้จริงทุกเดือน: ระบบหักยอดหนี้ (ค่างวด + โปะ) ทุกวันครบชำระ และนับเป็นเงินออกในกระแสเงินสด/ปฏิทินจ่ายเงิน">
+                              <input
+                                type="checkbox"
+                                checked={!!l.extraIsReal}
+                                onChange={(e) =>
+                                  updateItem("liabilities", l.id, e.target.checked ? { extraIsReal: true, extraRealSince: todayStr() } : { extraIsReal: false, extraRealSince: "" })
+                                }
+                              />
+                              โปะจริงทุกเดือน
+                              {l.extraIsReal && l.extraRealSince ? <span style={{ fontSize: "10px", color: "#8A93A0" }}>(ตั้งแต่ {l.extraRealSince})</span> : null}
+                            </label>
+                          )}
                           <span style={{ color: "#8A93A0" }}>
                             ก้อนเดียว (ตอนนี้){" "}
                             <span style={{ fontFamily: "JetBrains Mono", color: "#EAE7E0" }}>
@@ -6855,7 +6881,7 @@ function DebtTab({
                               </div>
                               {info.hasPlan && info.plan.feasible && (
                                 <div style={{ color: "#4FA37B" }}>
-                                  ถ้าโปะตามนี้: ปิด {formatDebtFreeDate(info.plan.months, { yearSystem })} (เร็วขึ้น {fmtSpan(info.monthsSooner)}) · ดอกเบี้ย {fmtTHB(info.plan.interest)} ·{" "}
+                                  {l.extraIsReal && !(Number(l.extraLump) > 0) ? "โปะจริงตามนี้:" : "ถ้าโปะตามนี้:"} ปิด {formatDebtFreeDate(info.plan.months, { yearSystem })} (เร็วขึ้น {fmtSpan(info.monthsSooner)}) · ดอกเบี้ย {fmtTHB(info.plan.interest)} ·{" "}
                                   <b>ประหยัด {fmtTHB(info.saved)}</b>
                                 </div>
                               )}
@@ -6865,7 +6891,10 @@ function DebtTab({
                         </div>
                         {(Number(l.extraMonthly) > 0 || Number(l.extraLump) > 0) && (
                           <div style={{ fontSize: "10px", color: "#8A93A0", marginTop: 4 }}>
-                            เป็นแผน ไม่ได้หักยอดจริง — นับรวมใน "วันที่ปลดหนี้" ด้านบนด้วย · โปะจริงแล้วให้แก้ยอดคงเหลือตาม statement และล้างช่องก้อนเดียวเป็น 0
+                            {l.extraIsReal
+                              ? `ยอดหนี้ถูกหัก ${(Number(l.monthlyPayment || 0) + Number(l.extraMonthly || 0)).toLocaleString()}/เดือน (ค่างวด + โปะ) ทุกวันที่ ${debtPayDay(l)} อัตโนมัติ · เดือนไหนไม่ได้โปะ ให้แก้ยอดคงเหลือตาม statement`
+                              : "โปะรายเดือนยังเป็นแผน ไม่ได้หักยอดจริง (ติ๊ก \"โปะจริงทุกเดือน\" ถ้าจ่ายจริง)"}
+                            {" "}· นับรวมใน "วันที่ปลดหนี้" ด้านบนด้วย · ก้อนเดียวเป็นแผนเสมอ — โปะจริงแล้วให้แก้ยอดคงเหลือและล้างช่องเป็น 0
                             {l.interestType === "flat" ? " · ดอกเบี้ยคงที่: ส่วนลดดอกเบี้ยเมื่อปิดก่อนกำหนดขึ้นกับเงื่อนไขของไฟแนนซ์" : ""}
                           </div>
                         )}
