@@ -319,6 +319,38 @@ function matchExistingOwner(typed, existingOwners) {
 // passed since then. Reducing-balance loans pay monthly interest first; flat-rate loans reduce by the
 // installment minus the fixed monthly interest (original × rate ÷ 12). Nothing is stored — it is recomputed
 // from the typed balance each time, so typing a new statement balance simply restarts the count.
+const dayOfIso = (v) => {
+  const m = /^\d{4}-\d{2}-(\d{2})/.exec(String(v || ""));
+  return m ? parseInt(m[1], 10) : null;
+};
+// Day of the month an installment is due: the "ชำระทุกวันที่" field, else the first-installment date,
+// else the next-payment or start date.
+function debtPayDay(l) {
+  const d = parseInt(l.paymentDay, 10);
+  if (d >= 1 && d <= 31) return d;
+  return dayOfIso(l.firstPaymentDate) || dayOfIso(l.nextPaymentDate) || dayOfIso(l.startDate) || 1;
+}
+const isoDate = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "").slice(0, 10)) ? String(v).slice(0, 10) : null);
+
+// Installments still to pay under the contract: due dates after today up to the maturity month.
+function contractInstallmentsLeft(l, todayISO = todayStr()) {
+  const endIdx = dateToMonthIndex(l.maturityDate);
+  if (endIdx === null) return null;
+  const day = debtPayDay(l);
+  const first = isoDate(l.firstPaymentDate);
+  let y = Number(todayISO.slice(0, 4));
+  let m = Number(todayISO.slice(5, 7)) - 1;
+  let n = 0;
+  for (let guard = 0; guard < 720 && y * 12 + m <= endIdx; guard++) {
+    const dim = new Date(y, m + 1, 0).getDate();
+    const due = `${y}-${String(m + 1).padStart(2, "0")}-${String(Math.min(day, dim)).padStart(2, "0")}`;
+    if (due > todayISO && (!first || due >= first)) n++;
+    m++;
+    if (m > 11) { m = 0; y++; }
+  }
+  return n;
+}
+
 function liveDebtBalance(l, todayISO = todayStr()) {
   const typed = Number(l.currentBalance || 0);
   const out = { balance: typed, paymentsApplied: 0 };
@@ -327,11 +359,8 @@ function liveDebtBalance(l, todayISO = todayStr()) {
   if (payment <= 0) return out;
   const asOf = String(l.balanceAsOf).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) || asOf >= todayISO) return out;
-  const dayFrom = (v) => {
-    const m = /^\d{4}-\d{2}-(\d{2})/.exec(String(v || ""));
-    return m ? parseInt(m[1], 10) : null;
-  };
-  const payDay = dayFrom(l.nextPaymentDate) || dayFrom(l.startDate) || 1;
+  const payDay = debtPayDay(l);
+  const firstDue = isoDate(l.firstPaymentDate);
   const apr = parseAPR(l.interestRate) / 100;
   const flat = l.interestType === "flat";
   const flatInterest = flat ? (Number(l.originalAmount || typed) * apr) / 12 : 0;
@@ -344,7 +373,7 @@ function liveDebtBalance(l, todayISO = todayStr()) {
     const due = `${y}-${String(m + 1).padStart(2, "0")}-${String(Math.min(payDay, dim)).padStart(2, "0")}`;
     if (due > todayISO) break;
     if (endIdx !== null && y * 12 + m > endIdx) break;
-    if (due > asOf) {
+    if (due > asOf && (!firstDue || due >= firstDue)) {
       const principal = flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12);
       if (principal <= 0) break; // installment does not even cover interest
       bal = Math.max(0, bal - principal);
@@ -359,7 +388,7 @@ function liveDebtBalance(l, todayISO = todayStr()) {
 
 function debtDueInMonth(l, year, monthIdx0) {
   const target = year * 12 + monthIdx0;
-  const start = dateToMonthIndex(l.startDate);
+  const start = dateToMonthIndex(l.firstPaymentDate) ?? dateToMonthIndex(l.startDate);
   if (start !== null && target < start) return false;
   let end = dateToMonthIndex(l.maturityDate);
   if (end === null && l.endYear) {
@@ -463,7 +492,7 @@ function buildMonthlyBills(data, year) {
     if (!l.monthlyPayment || l.status === "Closed" || l.status === "Paid") return;
     MONTH_ORDER.forEach((m, idx) => {
       if (!debtDueInMonth(l, year, idx)) return; // before the loan starts / after it ends
-      byMonth[m].push({ key: `debt-${l.id}`, name: l.name, category: "ผ่อนหนี้", amount: Number(l.monthlyPayment), source: "debt" });
+      byMonth[m].push({ key: `debt-${l.id}`, name: l.name, category: "ผ่อนหนี้", amount: Number(l.monthlyPayment), source: "debt", dueDay: debtPayDay(l) });
     });
   });
 
@@ -1780,7 +1809,7 @@ function WealthVitalityDashboard({ cloud = null }) {
       const paid = !!data.billStatus[billStatusKey(billKey, cfMonthAbbrev, cfYear)];
       items.push({
         id: `virtual-debt-${l.id}-${cashflowMonth}`,
-        date: `${cashflowMonth}-01`,
+        date: `${cashflowMonth}-${String(Math.min(debtPayDay(l), new Date(Number(cashflowMonth.slice(0, 4)), Number(cashflowMonth.slice(5, 7)), 0).getDate())).padStart(2, "0")}`,
         type: "รายจ่าย",
         flowCategory: "ชำระหนี้",
         category: l.name,
@@ -5137,6 +5166,11 @@ function MonthlyBillsTab({ removeBillFromYear, monthlyBillsByMonth, monthlyBills
                         ประมาณการ
                       </span>
                     )}
+                    {item.source === "debt" && item.dueDay && (
+                      <span className="text-xs px-1.5 py-0.5 rounded-full inline-block mt-0.5 ml-1" style={{ background: "#5B84B122", color: "#5B84B1", fontSize: "10.5px" }}>
+                        วันที่ {item.dueDay}
+                      </span>
+                    )}
                     {item.source === "custom" && (
                       <span
                         onClick={(e) => e.stopPropagation()}
@@ -6624,6 +6658,14 @@ function DebtTab({
                       <EditableText value={l.startDate || "-"} onSave={(v) => updateItem("liabilities", l.id, { startDate: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
                     </div>
                     <div>
+                      <div style={{ color: "#8A93A0" }}>ชำระทุกวันที่</div>
+                      <EditableText allowClear placeholder="1-31" value={l.paymentDay ? String(l.paymentDay) : `${debtPayDay(l)} (อัตโนมัติ)`} onSave={(v) => updateItem("liabilities", l.id, { paymentDay: String(v || "").replace(/[^0-9]/g, "") })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
+                    </div>
+                    <div>
+                      <div style={{ color: "#8A93A0" }}>งวดแรก</div>
+                      <EditableText allowClear placeholder="YYYY-MM-DD" value={l.firstPaymentDate || "-"} onSave={(v) => updateItem("liabilities", l.id, { firstPaymentDate: String(v || "").trim() })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
+                    </div>
+                    <div>
                       <div style={{ color: "#8A93A0" }}>วันที่ครบกำหนด</div>
                       {hasMaturityDate ? (
                         <EditableText allowClear placeholder="YYYY-MM-DD" value={l.maturityDate} onSave={(v) => updateItem("liabilities", l.id, { maturityDate: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
@@ -6651,7 +6693,9 @@ function DebtTab({
                     <div>
                       <div style={{ color: "#8A93A0" }}>งวดที่เหลือ (ประมาณ)</div>
                       <span style={{ fontFamily: "JetBrains Mono", fontSize: "12px", color: "#8A93A0" }}>
-                        {standalone.feasible && standalone.months ? `${standalone.months} งวด` : "-"}
+                        {l.interestType === "flat" && contractInstallmentsLeft(l) !== null
+                          ? `${contractInstallmentsLeft(l)} งวด`
+                          : standalone.feasible && standalone.months ? `${standalone.months} งวด` : "-"}
                       </span>
                     </div>
                     <div>
