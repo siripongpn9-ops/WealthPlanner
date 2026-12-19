@@ -315,6 +315,48 @@ function matchExistingOwner(typed, existingOwners) {
   return hit || t;
 }
 
+// Balance today = the balance the user typed (as of balanceAsOf) minus every installment whose due date has
+// passed since then. Reducing-balance loans pay monthly interest first; flat-rate loans reduce by the
+// installment minus the fixed monthly interest (original × rate ÷ 12). Nothing is stored — it is recomputed
+// from the typed balance each time, so typing a new statement balance simply restarts the count.
+function liveDebtBalance(l, todayISO = todayStr()) {
+  const typed = Number(l.currentBalance || 0);
+  const out = { balance: typed, paymentsApplied: 0 };
+  if (l.status === "Closed" || l.status === "Paid" || !l.balanceAsOf || typed <= 0) return out;
+  const payment = Number(l.monthlyPayment || 0);
+  if (payment <= 0) return out;
+  const asOf = String(l.balanceAsOf).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) || asOf >= todayISO) return out;
+  const dayFrom = (v) => {
+    const m = /^\d{4}-\d{2}-(\d{2})/.exec(String(v || ""));
+    return m ? parseInt(m[1], 10) : null;
+  };
+  const payDay = dayFrom(l.nextPaymentDate) || dayFrom(l.startDate) || 1;
+  const apr = parseAPR(l.interestRate) / 100;
+  const flat = l.interestType === "flat";
+  const flatInterest = flat ? (Number(l.originalAmount || typed) * apr) / 12 : 0;
+  const endIdx = dateToMonthIndex(l.maturityDate);
+  let bal = typed;
+  let y = Number(asOf.slice(0, 4));
+  let m = Number(asOf.slice(5, 7)) - 1;
+  for (let guard = 0; guard < 600 && bal > 0.5; guard++) {
+    const dim = new Date(y, m + 1, 0).getDate();
+    const due = `${y}-${String(m + 1).padStart(2, "0")}-${String(Math.min(payDay, dim)).padStart(2, "0")}`;
+    if (due > todayISO) break;
+    if (endIdx !== null && y * 12 + m > endIdx) break;
+    if (due > asOf) {
+      const principal = flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12);
+      if (principal <= 0) break; // installment does not even cover interest
+      bal = Math.max(0, bal - principal);
+      out.paymentsApplied++;
+    }
+    m++;
+    if (m > 11) { m = 0; y++; }
+  }
+  out.balance = Math.round(bal);
+  return out;
+}
+
 function debtDueInMonth(l, year, monthIdx0) {
   const target = year * 12 + monthIdx0;
   const start = dateToMonthIndex(l.startDate);
@@ -1269,7 +1311,31 @@ export default function WealthVitalityDashboardWrapper({ cloud = null }) {
 
 function WealthVitalityDashboard({ cloud = null }) {
   // With cloud sync on, start from the cloud copy; otherwise from this browser.
-  const [data, setData] = useState(() => (cloud?.initialData ? normalizeData(cloud.initialData) : loadData()));
+  const [rawData, setData] = useState(() => (cloud?.initialData ? normalizeData(cloud.initialData) : loadData()));
+  // What the app shows and calculates with: saved data, with each loan's balance brought forward to today.
+  // Saving and backups always use rawData (the balances the user typed + their as-of dates).
+  const todayKey = todayStr();
+  const data = useMemo(() => {
+    const liabilities = (rawData.liabilities || []).map((l) => {
+      const live = liveDebtBalance(l, todayKey);
+      return live.paymentsApplied ? { ...l, currentBalance: live.balance, typedBalance: l.currentBalance, autoPaidCount: live.paymentsApplied } : l;
+    });
+    return { ...rawData, liabilities };
+  }, [rawData, todayKey]);
+  // Loans saved before balances had an as-of date: a brand-new loan (balance = amount borrowed) counts from
+  // its start date; anything else starts counting from today. Runs once per such loan, then it is saved.
+  useEffect(() => {
+    const missing = (rawData.liabilities || []).filter((l) => !l.balanceAsOf);
+    if (!missing.length) return;
+    setData((d) => ({
+      ...d,
+      liabilities: d.liabilities.map((l) => {
+        if (l.balanceAsOf) return l;
+        const fresh = Number(l.originalAmount) > 0 && Number(l.currentBalance) === Number(l.originalAmount) && /^\d{4}-\d{2}-\d{2}/.test(String(l.startDate || ""));
+        return { ...l, balanceAsOf: fresh ? String(l.startDate).slice(0, 10) : todayStr() };
+      }),
+    }));
+  }, [rawData.liabilities]);
 
   // Data changed on another device (home ↔ clinic) and was pulled down by the sync layer.
   useEffect(() => {
@@ -1335,12 +1401,12 @@ function WealthVitalityDashboard({ cloud = null }) {
   useEffect(() => {
     try {
       // Local copy stays as an offline cache.
-      localStorage.setItem(LS_KEY, JSON.stringify(data));
+      localStorage.setItem(LS_KEY, JSON.stringify(rawData));
     } catch (e) {
       if (!cloud) showToast("บันทึกไม่สำเร็จ (พื้นที่เก็บข้อมูลเต็ม?)", true);
     }
-    if (cloud) cloud.queueSave(data);
-  }, [data, cloud]);
+    if (cloud) cloud.queueSave(rawData);
+  }, [rawData, cloud]);
 
   function showToast(msg, isError = false) {
     setToast({ msg, isError });
@@ -2357,7 +2423,7 @@ function WealthVitalityDashboard({ cloud = null }) {
   }
 
   function exportBackup() {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(rawData, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -6482,7 +6548,14 @@ function DebtTab({
                     <div className="flex items-start gap-2">
                       <div className="text-right">
                         <div style={{ fontFamily: "JetBrains Mono", fontSize: "16px", color: "#C1554A" }}>
-                          <EditableNumber value={l.currentBalance} onSave={(v) => updateItem("liabilities", l.id, { currentBalance: v })} />
+                          <EditableNumber value={l.currentBalance} onSave={(v) => updateItem("liabilities", l.id, { currentBalance: v, balanceAsOf: todayStr() })} />
+                        </div>
+                        <div style={{ fontSize: "10.5px", color: "#8A93A0" }} title="ยอดนี้ลดลงเองทุกครั้งที่ผ่านวันครบกำหนดผ่อน — แก้ยอดเมื่อได้ statement ใหม่ ระบบจะเริ่มนับจากวันนั้น">
+                          {l.autoPaidCount
+                            ? <>ยอดตั้งต้น {Number(l.typedBalance).toLocaleString()} ณ </>
+                            : <>ยอด ณ </>}
+                          <EditableText value={l.balanceAsOf || "-"} onSave={(v) => updateItem("liabilities", l.id, { balanceAsOf: String(v || "").trim() })} style={{ fontFamily: "JetBrains Mono", fontSize: "10.5px" }} />
+                          {l.autoPaidCount ? <> · หักแล้ว {l.autoPaidCount} งวด</> : null}
                         </div>
                         {payoffM && !isPaidOff && <div style={{ fontSize: "11px", color: "#4FA37B" }}>ในแผนนี้ปิดได้ {formatDebtFreeDate(payoffM, { yearSystem })}</div>}
                       </div>
@@ -6847,6 +6920,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
         category: form.category,
         originalAmount: Number(form.originalAmount || form.currentBalance || 0),
         currentBalance: Number(form.currentBalance || 0),
+        balanceAsOf: todayStr(),
         interestRate: form.interestRate,
         interestType: form.interestType,
         monthlyPayment: Number(form.monthlyPayment || 0),
