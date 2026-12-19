@@ -213,7 +213,9 @@ function estimateStandalonepayoff(liability) {
   if (payment <= 0) return { months: null, date: null, feasible: false };
 
   let months;
-  if (liability.interestType === "flat") {
+  if (liability.interestType === "fixedPrincipal" && Number(liability.principalPerMonth) > 0) {
+    months = Math.ceil(balance / Number(liability.principalPerMonth));
+  } else if (liability.interestType === "flat") {
     const flatInterest = original * (apr / 100 / 12);
     const principalPortion = payment - flatInterest;
     if (principalPortion <= 0) return { months: null, date: null, feasible: false };
@@ -355,7 +357,8 @@ function liveDebtBalance(l, todayISO = todayStr()) {
   const typed = Number(l.currentBalance || 0);
   const out = { balance: typed, paymentsApplied: 0 };
   if (l.status === "Closed" || l.status === "Paid" || !l.balanceAsOf || typed <= 0) return out;
-  const payment = Number(l.monthlyPayment || 0);
+  const fixedPrincipal = l.interestType === "fixedPrincipal";
+  const payment = fixedPrincipal ? Number(l.principalPerMonth || 0) : Number(l.monthlyPayment || 0);
   if (payment <= 0) return out;
   const asOf = String(l.balanceAsOf).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) || asOf >= todayISO) return out;
@@ -374,7 +377,7 @@ function liveDebtBalance(l, todayISO = todayStr()) {
     if (due > todayISO) break;
     if (endIdx !== null && y * 12 + m > endIdx) break;
     if (due > asOf && (!firstDue || due >= firstDue)) {
-      const principal = flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12);
+      const principal = fixedPrincipal ? payment : flat ? (payment - flatInterest > 0 ? payment - flatInterest : payment) : payment - bal * (apr / 12);
       if (principal <= 0) break; // installment does not even cover interest
       bal = Math.max(0, bal - principal);
       out.paymentsApplied++;
@@ -1347,7 +1350,14 @@ function WealthVitalityDashboard({ cloud = null }) {
   const data = useMemo(() => {
     const liabilities = (rawData.liabilities || []).map((l) => {
       const live = liveDebtBalance(l, todayKey);
-      return live.paymentsApplied ? { ...l, currentBalance: live.balance, typedBalance: l.currentBalance, autoPaidCount: live.paymentsApplied } : l;
+      let out = live.paymentsApplied ? { ...l, currentBalance: live.balance, typedBalance: l.currentBalance, autoPaidCount: live.paymentsApplied } : l;
+      // Fixed-principal loans (เงินต้นคงที่ + ดอกเบี้ย): this month's installment = principal + interest on today's balance.
+      if (l.interestType === "fixedPrincipal" && Number(l.principalPerMonth) > 0) {
+        const bal = Number(out.currentBalance || 0);
+        const pay = bal > 0 ? Math.min(Number(l.principalPerMonth), bal) + Math.round((bal * parseAPR(l.interestRate)) / 100 / 12) : 0;
+        out = { ...out, monthlyPayment: pay };
+      }
+      return out;
     });
     return { ...rawData, liabilities };
   }, [rawData, todayKey]);
@@ -6623,6 +6633,7 @@ function DebtTab({
                         style={{ background: "transparent", color: "#EAE7E0", fontFamily: "JetBrains Mono", border: "none" }}
                       >
                         <option value="reducing">ลดต้นลดดอก</option>
+                        <option value="fixedPrincipal">เงินต้นคงที่ + ดอกเบี้ย</option>
                         <option value="flat">คงที่</option>
                       </select>
                       {l.interestType === "flat" && (
@@ -6632,10 +6643,22 @@ function DebtTab({
                       )}
                     </div>
                     <div>
-                      <div style={{ color: "#8A93A0" }}>ผ่อน/เดือน</div>
-                      <span style={{ fontFamily: "JetBrains Mono" }}>
-                        <EditableNumber value={l.monthlyPayment} onSave={(v) => updateItem("liabilities", l.id, { monthlyPayment: v })} />
-                      </span>
+                      {l.interestType === "fixedPrincipal" ? (
+                        <>
+                          <div style={{ color: "#8A93A0" }}>เงินต้น/งวด</div>
+                          <span style={{ fontFamily: "JetBrains Mono" }}>
+                            <EditableNumber value={l.principalPerMonth || 0} onSave={(v) => updateItem("liabilities", l.id, { principalPerMonth: v })} />
+                          </span>
+                          <div style={{ fontSize: "10px", color: "#8A93A0" }}>+ ดอกเบี้ย ≈ {Math.max(0, Number(l.monthlyPayment || 0) - Number(l.principalPerMonth || 0)).toLocaleString()} = จ่าย ≈ {Number(l.monthlyPayment || 0).toLocaleString()}/เดือน</div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ color: "#8A93A0" }}>ผ่อน/เดือน</div>
+                          <span style={{ fontFamily: "JetBrains Mono" }}>
+                            <EditableNumber value={l.monthlyPayment} onSave={(v) => updateItem("liabilities", l.id, { monthlyPayment: v })} />
+                          </span>
+                        </>
+                      )}
                     </div>
                     <div>
                       <div style={{ color: "#8A93A0" }}>สถานะ</div>
@@ -6967,6 +6990,7 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
         balanceAsOf: todayStr(),
         interestRate: form.interestRate,
         interestType: form.interestType,
+        principalPerMonth: Number(form.principalPerMonth || 0),
         monthlyPayment: Number(form.monthlyPayment || 0),
         startDate: form.startDate,
         maturityDate: form.maturityDate,
@@ -7196,14 +7220,23 @@ function EntryModal({ modal, onClose, onSave, familyMembers, onAddLot, onSellFIF
                       style={{ background: "#101820", border: "1px solid #2A3949", color: "#EAE7E0", fontFamily: "Inter" }}
                     >
                       <option value="reducing">ลดต้นลดดอก</option>
+                      <option value="fixedPrincipal">เงินต้นคงที่ + ดอกเบี้ย</option>
                       <option value="flat">คงที่</option>
                     </select>
                   </label>
                 </div>
                 <div style={{ fontSize: "10.5px", color: "#8A93A0", marginTop: -8 }}>
-                  {form.interestType === "flat" ? "คงที่ (Flat Rate) — ดอกเบี้ยคิดจากเงินต้นเริ่มต้นตลอดสัญญา" : "ลดต้นลดดอก (Reducing Balance) — ดอกเบี้ยคิดจากยอดคงเหลือแต่ละงวด"}
+                  {form.interestType === "flat"
+                    ? "คงที่ (Flat Rate) — ดอกเบี้ยคิดจากเงินต้นเริ่มต้นตลอดสัญญา"
+                    : form.interestType === "fixedPrincipal"
+                    ? "เงินต้นคงที่ + ดอกเบี้ย — ตัดเงินต้นเท่ากันทุกงวด บวกดอกเบี้ยตามยอดคงเหลือ (เช่น เงินกู้สหกรณ์บางประเภท)"
+                    : "ลดต้นลดดอก (Reducing Balance) — ผ่อนเท่ากันทุกงวด ดอกเบี้ยคิดจากยอดคงเหลือ"}
                 </div>
-                <InputField label="ผ่อนต่อเดือน (฿)" type="number" value={form.monthlyPayment} onChange={(e) => set("monthlyPayment", e.target.value)} placeholder="" />
+                {form.interestType === "fixedPrincipal" ? (
+                  <InputField label="เงินต้นต่องวด (฿)" type="number" value={form.principalPerMonth} onChange={(e) => set("principalPerMonth", e.target.value)} placeholder="เช่น 4000" />
+                ) : (
+                  <InputField label="ผ่อนต่อเดือน (฿)" type="number" value={form.monthlyPayment} onChange={(e) => set("monthlyPayment", e.target.value)} placeholder="" />
+                )}
                 <div className="grid grid-cols-2 gap-3">
                   <InputField label="วันที่เริ่มกู้" type="date" value={form.startDate} onChange={(e) => set("startDate", e.target.value)} />
                   <InputField label="วันที่ครบกำหนด" type="date" value={form.maturityDate} onChange={(e) => set("maturityDate", e.target.value)} />
