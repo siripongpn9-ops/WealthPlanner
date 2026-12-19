@@ -75,17 +75,41 @@ function effectiveAPR(l) {
   return (apr * 2 * n) / (n + 1);
 }
 
+// One loan on its own: months to pay off and interest still to pay, with an optional extra payment every
+// month and an optional one-off lump paid now. Used to show what prepaying (โปะ) a single loan saves.
+function simulateSingleLoan(l, extraMonthly = 0, lump = 0) {
+  let bal = Math.max(0, Number(l.currentBalance || 0) - Number(lump || 0));
+  const apr = parseAPR(l.interestRate) / 100 / 12;
+  const flatInt = l.interestType === "flat" ? Number(l.originalAmount || l.currentBalance || 0) * apr : 0;
+  const fixedP = l.interestType === "fixedPrincipal" ? Number(l.principalPerMonth || 0) : 0;
+  const basePay = Number(l.monthlyPayment || 0);
+  const extra = Number(extraMonthly || 0);
+  let months = 0;
+  let interest = 0;
+  while (bal > 0.5 && months < DEBT_SIM_MAX_MONTHS) {
+    months++;
+    const i = l.interestType === "flat" ? flatInt : bal * apr;
+    const pay = (fixedP ? fixedP + i : basePay) + extra;
+    if (pay <= i) return { months: null, interest: null, feasible: false };
+    interest += i;
+    bal = bal + i - pay;
+  }
+  if (bal > 0.5) return { months: null, interest: null, feasible: false };
+  return { months, interest, feasible: true };
+}
+
 function simulateDebtPayoff(liabilities, extraPayment, strategy) {
   const debts = liabilities
     .filter((l) => l.status !== "Closed" && l.status !== "Paid" && Number(l.currentBalance) > 0)
     .map((l) => ({
       id: l.id,
       name: l.name,
-      balance: Number(l.currentBalance) || 0,
+      // a planned one-off prepayment (โปะก้อนเดียว) is treated as paid now; a planned monthly prepayment is added to the installment
+      balance: Math.max(0, (Number(l.currentBalance) || 0) - (Number(l.extraLump) || 0)),
       originalAmount: Number(l.originalAmount || l.currentBalance) || 0,
       apr: parseAPR(l.interestRate),
       effApr: effectiveAPR(l),
-      minPayment: Number(l.monthlyPayment) || 0,
+      minPayment: (Number(l.monthlyPayment) || 0) + (Number(l.extraMonthly) || 0),
       interestType: l.interestType === "flat" ? "flat" : "reducing",
     }));
 
@@ -6374,7 +6398,23 @@ function DebtTab({
   const nextDebt = orderedDebts.find((l) => l.status !== "Closed" && l.status !== "Paid" && Number(l.currentBalance) > 0);
   const paidOffCount = liabilities.length - activeDebtsCount;
   const totalMinPayment = liabilities.reduce((s, l) => (l.status === "Closed" || l.status === "Paid" ? s : s + Number(l.monthlyPayment || 0)), 0);
-  const totalBudget = totalMinPayment + debtExtraPayment;
+  const totalPerLoanExtra = liabilities.reduce((s, l) => (l.status === "Closed" || l.status === "Paid" ? s : s + Number(l.extraMonthly || 0)), 0);
+  const totalBudget = totalMinPayment + totalPerLoanExtra + debtExtraPayment;
+  // What each loan's own prepayment plan saves vs paying only the installment.
+  const prepayInfo = {};
+  liabilities.forEach((l) => {
+    if (l.status === "Closed" || l.status === "Paid" || !(Number(l.currentBalance) > 0)) return;
+    const base = simulateSingleLoan(l);
+    const hasPlan = Number(l.extraMonthly) > 0 || Number(l.extraLump) > 0;
+    const plan = hasPlan ? simulateSingleLoan(l, l.extraMonthly, l.extraLump) : base;
+    prepayInfo[l.id] = { base, plan, hasPlan, saved: base.feasible && plan.feasible ? base.interest - plan.interest : null, monthsSooner: base.feasible && plan.feasible ? base.months - plan.months : null };
+  });
+  const totalPrepaySaved = Object.values(prepayInfo).reduce((s, x) => s + (x.hasPlan && x.saved ? x.saved : 0), 0);
+  const fmtSpan = (m) => {
+    if (!m || m <= 0) return "0 เดือน";
+    const y = Math.floor(m / 12), mm = m % 12;
+    return `${y ? `${y} ปี ` : ""}${mm ? `${mm} เดือน` : ""}`.trim();
+  };
 
   const betterStrategy =
     debtSimSnowball.totalInterest === debtSimAvalanche.totalInterest
@@ -6404,6 +6444,9 @@ function DebtTab({
         <div className="flex flex-col items-end gap-1" style={{ fontFamily: "JetBrains Mono" }}>
           <div style={{ fontSize: "12px", color: "#8A93A0" }}>ดอกเบี้ยที่จะจ่ายรวม (แผนปัจจุบัน)</div>
           <div style={{ fontSize: "1.4rem", color: "#C1554A" }}>{fmtTHB(activeDebtSim.totalInterest)}</div>
+          {totalPrepaySaved > 0 && (
+            <div style={{ fontSize: "12px", color: "#4FA37B" }}>แผนโปะรายก้อนประหยัดดอกเบี้ย ≈ {fmtTHB(totalPrepaySaved)}</div>
+          )}
           {(!activeDebtSim.feasible || activeDebtSim.capped) && activeDebtsCount > 0 && (
             <div style={{ fontSize: "11px", color: "#C1554A", maxWidth: 240, textAlign: "right" }}>
               ⚠ ยอดผ่อนขั้นต่ำรวมอาจไม่พอจ่ายดอกเบี้ยของหนี้บางก้อน ลองเพิ่มเงินโปะ
@@ -6781,6 +6824,54 @@ function DebtTab({
                       <EditableText allowClear placeholder="เช่น 2056" value={l.endYear || "-"} onSave={(v) => updateItem("liabilities", l.id, { endYear: v })} style={{ fontFamily: "JetBrains Mono", fontSize: "12px" }} />
                     </div>
                   </div>
+                  {prepayInfo[l.id] && (() => {
+                    const info = prepayInfo[l.id];
+                    return (
+                      <div className="mt-3 p-3 rounded-lg" style={{ background: "#101820", border: "1px solid #1E2A38", fontSize: "12px" }}>
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <span style={{ color: "#C9A227", fontWeight: 600 }}>💰 โปะเพิ่ม</span>
+                          <span style={{ color: "#8A93A0" }}>
+                            ทุกเดือน{" "}
+                            <span style={{ fontFamily: "JetBrains Mono", color: "#EAE7E0" }}>
+                              <EditableNumber value={l.extraMonthly || 0} onSave={(v) => updateItem("liabilities", l.id, { extraMonthly: v })} />
+                            </span>{" "}
+                            บาท
+                          </span>
+                          <span style={{ color: "#8A93A0" }}>
+                            ก้อนเดียว (ตอนนี้){" "}
+                            <span style={{ fontFamily: "JetBrains Mono", color: "#EAE7E0" }}>
+                              <EditableNumber value={l.extraLump || 0} onSave={(v) => updateItem("liabilities", l.id, { extraLump: v })} />
+                            </span>{" "}
+                            บาท
+                          </span>
+                        </div>
+                        <div className="mt-2" style={{ fontFamily: "JetBrains Mono", fontSize: "11.5px", lineHeight: 1.8 }}>
+                          {!info.base.feasible ? (
+                            <span style={{ color: "#C1554A" }}>ยอดผ่อนไม่พอจ่ายดอกเบี้ย — ตรวจยอดผ่อน/ดอกเบี้ย</span>
+                          ) : (
+                            <>
+                              <div style={{ color: "#8A93A0" }}>
+                                ผ่อนตามงวด: ปิด {formatDebtFreeDate(info.base.months, { yearSystem })} · ดอกเบี้ยที่เหลือ {fmtTHB(info.base.interest)}
+                              </div>
+                              {info.hasPlan && info.plan.feasible && (
+                                <div style={{ color: "#4FA37B" }}>
+                                  ถ้าโปะตามนี้: ปิด {formatDebtFreeDate(info.plan.months, { yearSystem })} (เร็วขึ้น {fmtSpan(info.monthsSooner)}) · ดอกเบี้ย {fmtTHB(info.plan.interest)} ·{" "}
+                                  <b>ประหยัด {fmtTHB(info.saved)}</b>
+                                </div>
+                              )}
+                              {!info.hasPlan && <div style={{ color: "#8A93A0", fontFamily: "Inter", fontSize: "10.5px" }}>ใส่ยอดโปะเพื่อดูว่าปิดเร็วขึ้นและประหยัดดอกเบี้ยเท่าไร</div>}
+                            </>
+                          )}
+                        </div>
+                        {(Number(l.extraMonthly) > 0 || Number(l.extraLump) > 0) && (
+                          <div style={{ fontSize: "10px", color: "#8A93A0", marginTop: 4 }}>
+                            เป็นแผน ไม่ได้หักยอดจริง — นับรวมใน "วันที่ปลดหนี้" ด้านบนด้วย · โปะจริงแล้วให้แก้ยอดคงเหลือตาม statement และล้างช่องก้อนเดียวเป็น 0
+                            {l.interestType === "flat" ? " · ดอกเบี้ยคงที่: ส่วนลดดอกเบี้ยเมื่อปิดก่อนกำหนดขึ้นกับเงื่อนไขของไฟแนนซ์" : ""}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {(l.notes || true) && (
                     <div className="mt-2 pt-2" style={{ borderTop: "1px solid #1E2A38" }}>
                       <EditableText
