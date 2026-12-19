@@ -109,7 +109,10 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
       originalAmount: Number(l.originalAmount || l.currentBalance) || 0,
       apr: parseAPR(l.interestRate),
       effApr: effectiveAPR(l),
-      minPayment: (Number(l.monthlyPayment) || 0) + (Number(l.extraMonthly) || 0),
+      minPayment: Number(l.monthlyPayment) || 0,
+      // a loan's own monthly prepayment goes only to that loan; when the loan is paid off it stops
+      // (it is NOT rolled over to other loans — only installments and the shared extra roll over)
+      extra: Number(l.extraMonthly) || 0,
       interestType: l.interestType === "flat" ? "flat" : "reducing",
     }));
 
@@ -132,7 +135,8 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
 
   // Feasibility check: budget must cover at least this month's interest, otherwise balance never shrinks
   const firstMonthInterest = debts.reduce((s, d) => s + monthlyInterestOf(d), 0);
-  const feasible = totalBudget > firstMonthInterest || firstMonthInterest === 0;
+  const totalOwnExtra = debts.reduce((s, d) => s + d.extra, 0);
+  const feasible = totalBudget + totalOwnExtra > firstMonthInterest || firstMonthInterest === 0;
 
   while (debts.some((d) => d.balance > 0.5) && month < DEBT_SIM_MAX_MONTHS) {
     month++;
@@ -150,6 +154,7 @@ function simulateDebtPayoff(liabilities, extraPayment, strategy) {
         const pay = Math.min(d.minPayment, d.balance);
         d.balance -= pay;
         remaining -= pay;
+        if (d.balance > 0 && d.extra > 0) d.balance -= Math.min(d.extra, d.balance);
         if (d.balance <= 0.5 && !payoffMonth[d.id]) payoffMonth[d.id] = month;
       }
     });
