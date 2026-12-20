@@ -10,7 +10,8 @@ import {
   LineChart as LineChartIcon, ArrowUpRight, ArrowDownRight, X, Download,
   ChevronRight, ChevronLeft, Circle, Shield, ShieldCheck, CalendarDays, AlertTriangle,
   Users, Info, CheckCircle2, Home, Gem, Building2, Landmark, Globe, Target, Flame, Snowflake, Mountain,
-  Scroll, FileText, HeartHandshake, Scale, ClipboardCheck
+  Scroll, FileText, HeartHandshake, Scale, ClipboardCheck,
+  RefreshCw,
 } from "lucide-react";
 
 /* ---------------------------------------------------------
@@ -1405,6 +1406,17 @@ function WealthVitalityDashboard({ cloud = null }) {
   }, [rawData, todayKey]);
   // Loans saved before balances had an as-of date: a brand-new loan (balance = amount borrowed) counts from
   // its start date; anything else starts counting from today. Runs once per such loan, then it is saved.
+  // Gold holdings: refresh the buy-back price from the Gold Traders Association once a day when the app opens.
+  const goldAutoRef = useRef(false);
+  useEffect(() => {
+    if (goldAutoRef.current) return;
+    const metals = rawData.preciousMetals || [];
+    const stale = metals.some((m) => goldTypeOf(m) !== "none" && m.priceDate !== todayStr());
+    if (!stale) return;
+    goldAutoRef.current = true;
+    updateGoldPrices(metals, updateItem).catch(() => {});
+  }, [rawData.preciousMetals]);
+
   useEffect(() => {
     const missing = (rawData.liabilities || []).filter((l) => !l.balanceAsOf);
     if (!missing.length) return;
@@ -4399,7 +4411,43 @@ function RealEstateSection({ realEstate, totalValue, totalCost, setModal, remove
   );
 }
 
+// Gold type of a holding: "ornament" (ทองรูปพรรณ) or "bar" (ทองคำแท่ง). Items saved before this existed
+// and named/categorised as gold count as ornaments.
+function goldTypeOf(m) {
+  if (m.goldType === "ornament" || m.goldType === "bar" || m.goldType === "none") return m.goldType;
+  return /gold|ทอง/i.test(`${m.subCategory || ""} ${m.name || ""}`) ? "ornament" : "none";
+}
+
+// Fetches today's Gold Traders Association prices and writes the buy-back price (ราคารับซื้อ — what a shop
+// pays you) into every gold holding, per baht-weight.
+async function updateGoldPrices(metals, updateItem) {
+  const res = await fetch("/api/gold");
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok || !j.ok) throw new Error((j.errors && j.errors.join(" · ")) || `HTTP ${res.status}`);
+  let n = 0;
+  metals.forEach((m) => {
+    const t = goldTypeOf(m);
+    if (t === "none") return;
+    const price = t === "bar" ? j.bar.buy : j.ornament.buy;
+    if (!price) return;
+    updateItem("preciousMetals", m.id, { marketPrice: price, priceDate: todayStr(), priceSource: `สมาคมค้าทองคำ ${j.updated || ""}`.trim() });
+    n++;
+  });
+  return { n, quote: j };
+}
+
 function MetalsSection({ metals, totalValue, totalCost, setModal, removeItem, updateItem }) {
+  const [goldStatus, setGoldStatus] = useState(null);
+  async function refreshGold() {
+    setGoldStatus({ loading: true });
+    try {
+      const { n, quote } = await updateGoldPrices(metals, updateItem);
+      setGoldStatus({ n, quote });
+    } catch (e) {
+      setGoldStatus({ error: String(e.message || e) });
+    }
+  }
+  const hasGold = metals.some((m) => goldTypeOf(m) !== "none");
   return (
     <div className="flex flex-col gap-6">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -4410,18 +4458,32 @@ function MetalsSection({ metals, totalValue, totalCost, setModal, removeItem, up
         <div className="flex items-center justify-between mb-4">
           <div>
             <div style={{ fontFamily: "Fraunces", fontSize: "1.1rem" }}>โลหะมีค่าและของสะสม</div>
-            <div style={{ fontSize: "11px", color: "#8A93A0", marginTop: 2 }}>แตะ ชื่อ / จำนวน / ต้นทุน / ราคาตลาด เพื่อแก้ไข</div>
+            <div style={{ fontSize: "11px", color: "#8A93A0", marginTop: 2 }}>แตะ ชื่อ / จำนวน / ต้นทุน / ราคาตลาด เพื่อแก้ไข · ทอง: จำนวนเป็น "บาททองคำ" ราคาต่อบาท</div>
           </div>
+          <div className="flex items-center gap-2">
+          {hasGold && (
+            <button onClick={refreshGold} disabled={goldStatus?.loading} className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs" style={{ background: "#1E2A38", border: "1px solid #2A3949", color: "#EAE7E0" }} title="ดึงราคารับซื้อล่าสุดจากสมาคมค้าทองคำ">
+              <RefreshCw size={13} /> {goldStatus?.loading ? "กำลังดึง..." : "อัปเดตราคาทอง"}
+            </button>
+          )}
           <button onClick={() => setModal({ type: "preciousMetal" })} className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs" style={{ background: "#C9A227", color: "#101820", fontWeight: 600 }}>
             <Plus size={13} /> เพิ่มรายการ
           </button>
+          </div>
         </div>
+        {goldStatus && !goldStatus.loading && (
+          <div className="mb-3 p-2 rounded-lg" style={{ background: goldStatus.error ? "#C1554A18" : "#4FA37B18", fontSize: "11.5px", color: goldStatus.error ? "#C1554A" : "#4FA37B" }}>
+            {goldStatus.error
+              ? `ดึงราคาทองไม่สำเร็จ: ${goldStatus.error} — แก้ราคาเองได้ที่ช่องราคาตลาด`
+              : `อัปเดต ${goldStatus.n} รายการ · สมาคมค้าทองคำ ${goldStatus.quote.updated || ""} · ทองแท่ง รับซื้อ ${fmtTHB(goldStatus.quote.bar.buy)} / ขาย ${fmtTHB(goldStatus.quote.bar.sell)} · ทองรูปพรรณ รับซื้อ ${fmtTHB(goldStatus.quote.ornament.buy)} / ขาย ${fmtTHB(goldStatus.quote.ornament.sell)}`}
+          </div>
+        )}
         {metals.length ? (
           <div className="overflow-x-auto">
             <table>
               <thead>
                 <tr>
-                  <th>ชื่อ</th><th style={{ textAlign: "right" }}>จำนวน</th><th style={{ textAlign: "right" }}>ต้นทุนเฉลี่ย</th>
+                  <th>ชื่อ</th><th>ชนิด</th><th style={{ textAlign: "right" }}>จำนวน</th><th style={{ textAlign: "right" }}>ต้นทุนเฉลี่ย</th>
                   <th style={{ textAlign: "right" }}>ราคาตลาด</th><th style={{ textAlign: "right" }}>มูลค่า</th>
                   <th style={{ textAlign: "right" }}>กำไร/ขาดทุน</th><th></th>
                 </tr>
@@ -4435,6 +4497,18 @@ function MetalsSection({ metals, totalValue, totalCost, setModal, removeItem, up
                   return (
                     <tr key={m.id}>
                       <td><EditableText value={m.name} onSave={(v) => updateItem("preciousMetals", m.id, { name: v })} style={{ fontSize: "13px" }} /></td>
+                      <td>
+                        <select
+                          value={goldTypeOf(m)}
+                          onChange={(e) => updateItem("preciousMetals", m.id, { goldType: e.target.value })}
+                          className="text-xs outline-none"
+                          style={{ background: "transparent", color: "#EAE7E0", border: "none" }}
+                        >
+                          <option value="ornament">ทองรูปพรรณ</option>
+                          <option value="bar">ทองคำแท่ง</option>
+                          <option value="none">อื่นๆ (ไม่อัปเดตราคา)</option>
+                        </select>
+                      </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
                         <EditableNumber value={m.qty} onSave={(v) => updateItem("preciousMetals", m.id, { qty: v })} />
                       </td>
@@ -4442,7 +4516,12 @@ function MetalsSection({ metals, totalValue, totalCost, setModal, removeItem, up
                         <EditableNumber value={m.avgCost} onSave={(v) => updateItem("preciousMetals", m.id, { avgCost: v })} />
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>
-                        <EditableNumber value={m.marketPrice} onSave={(v) => updateItem("preciousMetals", m.id, { marketPrice: v })} />
+                        <EditableNumber value={m.marketPrice} onSave={(v) => updateItem("preciousMetals", m.id, { marketPrice: v, priceDate: todayStr(), priceSource: "กรอกเอง" })} />
+                        {m.priceDate && (
+                          <div style={{ fontSize: "10px", color: "#8A93A0" }} title={m.priceSource || ""}>
+                            {m.priceSource && m.priceSource !== "กรอกเอง" ? "รับซื้อ · " : ""}{m.priceDate}
+                          </div>
+                        )}
                       </td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right" }}>{fmtTHB(value)}</td>
                       <td style={{ fontFamily: "JetBrains Mono", textAlign: "right", color: g >= 0 ? "#4FA37B" : "#C1554A" }}>{g >= 0 ? "+" : ""}{gPct.toFixed(1)}%</td>
